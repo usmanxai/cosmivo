@@ -1,0 +1,20 @@
+"$schema" = "https://open-api.netlify.com/netlify.schema.json"
+
+# Cosmivo Web (Next.js) — Netlify Deployment Configuration
+# Note: The Python FastAPI control plane & WebSocket voice runtime (apps/api, engine, workers)
+# deploy separately (e.g. Docker/VPS per docs/ARCHITECTURE.md) and connect via NEXT_PUBLIC_* env vars.
+
+[build]
+  base = "apps/web"
+  command = "npm run build"
+  publish = ".next"
+  environment = { NODE_VERSION = "22" }
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    # Allow browser microphone capture exclusively on Cosmivo's own origin for FR-04 Browser Voice Test
+    Permissions-Policy = "microphone=(self), camera=(), geolocation=()"

@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+:root {
+  --cosmivo-forest: #173F32;
+  --cosmivo-green: #2F6B4F;
+  --cosmivo-sage: #61766B;
+  --cosmivo-beige: #F3E6D2;
+  --cosmivo-beige-soft: #FAF4EA;
+  --cosmivo-offwhite: #F6F5EF;
+  --cosmivo-white: #FFFFFF;
+  --cosmivo-ink: #111111;
+  --cosmivo-muted: #4E5E55;
+  --cosmivo-border: #DDD6C8;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: var(--cosmivo-offwhite);
+  color: var(--cosmivo-ink);
+  font-family: var(--font-body), ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+h4,
+.font-display {
+  font-family: var(--font-heading), ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: -0.02em;
+}
+
+.font-mono {
+  font-family: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Focus visibility for WCAG 2.2 AA */
+:focus-visible {
+  outline: 2px solid var(--cosmivo-forest);
+  outline-offset: 2px;
+}
+
+@keyframes subtle-pulse {
+  0%, 100% {
+    opacity: 0.7;
+    transform: scaleY(0.75);
+  }
+  50% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+.voice-bar {
+  animation: subtle-pulse 1.1s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-bar,
+  * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
