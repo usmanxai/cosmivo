@@ -47,24 +47,32 @@ engine = _build_engine(_settings.cosmivo_database_url)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
+_initialized = False
+
+
 def reconfigure_database(database_url: str) -> None:
     """Allow test suites to bind an isolated temporary database cleanly."""
-    global engine, SessionLocal
+    global engine, SessionLocal, _initialized
     engine.dispose()
     engine = _build_engine(database_url)
     SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    _initialized = False
 
 
 def init_db() -> None:
+    global _initialized
     import app.db.models  # noqa: F401
     from app.db.seed import seed_default_voices
 
     Base.metadata.create_all(bind=engine)
     with SessionLocal() as db:
         seed_default_voices(db)
+    _initialized = True
 
 
 def get_db() -> Generator[Session, None, None]:
+    if not _initialized:
+        init_db()
     db = SessionLocal()
     try:
         yield db

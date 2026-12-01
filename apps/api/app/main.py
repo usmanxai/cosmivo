@@ -8,10 +8,12 @@ from uuid import uuid4
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-# Ensure monorepo root is importable for `engine` and `workers`
+# Ensure both `apps/api` (`app.*`) and monorepo root (`engine.*`, `workers.*`) are importable
+_API_ROOT = Path(__file__).resolve().parents[1]
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+for _path in (str(_API_ROOT), str(_REPO_ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 from app.core.config import get_settings  # noqa: E402
 from app.core.errors import register_exception_handlers  # noqa: E402

@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from typing import Literal
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_database_url() -> str:
+    if os.getenv("VERCEL"):
+        return "sqlite:////tmp/cosmivo_dev.db"
+    return "sqlite:///./.data/cosmivo_dev.db"
 
 
 class Settings(BaseSettings):
@@ -19,7 +26,7 @@ class Settings(BaseSettings):
     cosmivo_cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     cosmivo_base_url: str = "http://127.0.0.1:8000"
 
-    cosmivo_database_url: str = "sqlite:///./.data/cosmivo_dev.db"
+    cosmivo_database_url: str = Field(default_factory=_default_database_url)
 
     cosmivo_auth_mode: Literal["local", "supabase"] = "local"
     cosmivo_jwt_secret: str = "cosmivo-dev-only-jwt-secret-change-in-production-32chars"
