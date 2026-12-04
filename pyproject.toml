@@ -17,9 +17,6 @@ dependencies = [
   "PyJWT[crypto]>=2.9.0,<3.0.0",
 ]
 
-[tool.vercel]
-entrypoint = "apps.api.app.main:app"
-
 [tool.pytest.ini_options]
 pythonpath = [".", "apps/api"]
 testpaths = ["tests"]

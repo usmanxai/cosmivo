@@ -124,6 +124,14 @@ def create_app() -> FastAPI:
 
     register_exception_handlers(app)
 
+    @app.get("/", tags=["System"], include_in_schema=False)
+    def service_index() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "service": "cosmivo-api",
+            "health": "/healthz",
+        }
+
     @app.get("/healthz", tags=["System"])
     def healthcheck() -> dict[str, str]:
         return {

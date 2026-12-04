@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -15,7 +16,9 @@ from app.core.supabase import (
 )
 from packages.database import COSMIVO_STORAGE_BUCKETS, workspace_storage_path
 
-_LOCAL_STORAGE_ROOT = Path(".data/storage")
+_LOCAL_STORAGE_ROOT = (
+    Path("/tmp/cosmivo_storage") if os.getenv("VERCEL") else Path(".data/storage")
+)
 
 
 def store_private_object(

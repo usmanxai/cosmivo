@@ -14,7 +14,7 @@ import {
   PageHeader,
   StatusFeedback,
 } from '@/components/ui/primitives';
-import { ApiClientError, API_BASE_URL, apiFetch } from '@/lib/api';
+import { ApiClientError, API_BASE_URL, apiFetch, getApiBaseUrl } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 
 interface InstantLeadJob {
@@ -41,6 +41,11 @@ export default function InstantLeadsPage() {
   const [consentRef, setConsentRef] = useState('web_lead_form_consent_v1');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
+  const [apiBase, setApiBase] = useState(API_BASE_URL);
+
+  useEffect(() => {
+    setApiBase(getApiBaseUrl());
+  }, []);
 
   const load = useCallback(async () => {
     if (!token || !activeWorkspace) return;
@@ -127,7 +132,7 @@ export default function InstantLeadsPage() {
             <h2 className="text-base font-semibold text-[#173F32]">Webhook Endpoint & Tester</h2>
           </div>
           <pre className="mt-3 overflow-x-auto rounded-lg border border-[#DDD6C8] bg-[#FFFFFF] p-3 font-mono text-[11px] text-[#173F32]">
-{`POST ${API_BASE_URL}/leads/instant
+{`POST ${apiBase}/leads/instant
 X-Api-Key: csmv_live_...
 Idempotency-Key: crm-event-123`}
           </pre>

@@ -1,10 +1,41 @@
 import type { ApiErrorEnvelope } from '@cosmivo/types';
 
 export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://127.0.0.1:8000/v1';
+  process.env.NEXT_PUBLIC_API_BASE_URL || 'http://127.0.0.1:8000/v1';
 
 export const WS_BASE_URL =
-  process.env.NEXT_PUBLIC_WS_BASE_URL ?? 'ws://127.0.0.1:8000/v1';
+  process.env.NEXT_PUBLIC_WS_BASE_URL || 'ws://127.0.0.1:8000/v1';
+
+export function getApiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, '');
+  }
+  if (
+    typeof window !== 'undefined' &&
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1'
+  ) {
+    return `${window.location.origin}/api/v1`;
+  }
+  return 'http://127.0.0.1:8000/v1';
+}
+
+export function getWsBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_WS_BASE_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, '');
+  }
+  if (
+    typeof window !== 'undefined' &&
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1'
+  ) {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${window.location.host}/api/v1`;
+  }
+  return 'ws://127.0.0.1:8000/v1';
+}
 
 export class ApiClientError extends Error {
   status: number;
@@ -43,7 +74,7 @@ export async function apiFetch<T>(
     headers.set('X-Workspace-Id', workspaceId);
   }
 
-  const res = await fetch(`${API_BASE_URL}${path}`, {
+  const res = await fetch(`${getApiBaseUrl()}${path}`, {
     ...rest,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,

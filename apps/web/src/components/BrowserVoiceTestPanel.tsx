@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Mic, MicOff, PhoneOff, Send, Volume2 } from 'lucide-react';
 import { Badge, Button, Card, StatusFeedback } from '@/components/ui/primitives';
-import { ApiClientError, WS_BASE_URL, apiFetch } from '@/lib/api';
+import { ApiClientError, apiFetch, getWsBaseUrl } from '@/lib/api';
 
 interface TranscriptItem {
   seq: number;
@@ -97,7 +97,7 @@ export function BrowserVoiceTestPanel({
 
       setActiveCallId(session.call_id);
       const ws = new WebSocket(
-        `${WS_BASE_URL}/media/${session.session_id}?token=${encodeURIComponent(session.media_token)}`,
+        `${getWsBaseUrl()}/media/${session.session_id}?token=${encodeURIComponent(session.media_token)}`,
       );
       wsRef.current = ws;
 

@@ -6,6 +6,7 @@ RUN pip install --no-cache-dir -r apps/api/requirements.txt psycopg[binary]
 
 COPY apps/api apps/api
 COPY engine engine
+COPY packages packages
 COPY workers workers
 
 ENV PYTHONPATH=/app:/app/apps/api
