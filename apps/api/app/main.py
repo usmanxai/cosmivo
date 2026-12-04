@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import inspect
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, FastAPI, Request
@@ -72,6 +74,18 @@ def _build_api_router() -> APIRouter:
 
 def create_app() -> FastAPI:
     cfg = get_settings()
+    fastapi_kwargs: dict[str, Any] = {}
+    if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+        # Cosmivo enforces PII-redacted structured logging via app.core.logging; bypass FastAPI's OTel bridge
+        # so unredacted validation logging or incompatible OpenTelemetry _logs.get_logger signatures never run.
+        fastapi_kwargs["telemetry"] = {
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "operation_spans": False,
+            "auto_configure": False,
+        }
+
     app = FastAPI(
         title="Cosmivo Control Plane API",
         version="0.2.0",
@@ -79,6 +93,7 @@ def create_app() -> FastAPI:
         docs_url="/v1/docs" if cfg.cosmivo_env != "production" else None,
         openapi_url="/v1/openapi.json" if cfg.cosmivo_env != "production" else None,
         lifespan=lifespan,
+        **fastapi_kwargs,
     )
 
     app.add_middleware(

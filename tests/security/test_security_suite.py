@@ -3,12 +3,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.core.errors import CosmivoError
 from app.core.security import validate_public_https_url, verify_webhook_hmac
+from app.main import create_app
 from engine.pipeline.prompt_guard import build_safe_model_context, detect_prompt_injection
 from engine.tools.registry import ToolExecutionGuard
 from tests.conftest import signup_and_create_workspace
@@ -128,3 +130,45 @@ def test_prompt_injection_and_tool_allowlist_guard() -> None:
         guard.validate("request_callback", {"preferred_time": "tomorrow"})
     with pytest.raises(CosmivoError):
         guard.validate("arbitrary_shell", {})
+
+
+def test_fastapi_app_safe_with_legacy_otel_get_logger_signature() -> None:
+    try:
+        from opentelemetry import _logs
+        from opentelemetry._logs import _internal as logs_internal
+    except ImportError:
+        return
+
+    class FakeLoggerProvider(_logs.LoggerProvider):
+        def get_logger(
+            self,
+            name: str,
+            version: str | None = None,
+            schema_url: str | None = None,
+            attributes: Any = None,
+        ) -> _logs.Logger:
+            return _logs.NoOpLogger(name, version=version, schema_url=schema_url, attributes=attributes)
+
+    def one_arg_get_logger(
+        name: str,
+        *,
+        version: str = "",
+        logger_provider: Any = None,
+        schema_url: str | None = None,
+        attributes: Any = None,
+    ) -> _logs.Logger:
+        return _logs.NoOpLogger(name, version=version, schema_url=schema_url, attributes=attributes)
+
+    prev_get_logger = _logs.get_logger
+    prev_provider = logs_internal._LOGGER_PROVIDER
+    try:
+        _logs.get_logger = one_arg_get_logger
+        logs_internal._LOGGER_PROVIDER = FakeLoggerProvider()
+        app = create_app()
+        with TestClient(app) as test_client:
+            res = test_client.get("/healthz")
+            assert res.status_code == 200
+            assert res.json()["status"] == "ok"
+    finally:
+        _logs.get_logger = prev_get_logger
+        logs_internal._LOGGER_PROVIDER = prev_provider
