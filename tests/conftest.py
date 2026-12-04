@@ -18,9 +18,10 @@ if str(API_ROOT) not in sys.path:
     sys.path.insert(0, str(API_ROOT))
 
 TEST_SUPABASE_JWT_SECRET = "test-supabase-jwt-secret-at-least-32-chars-long"
-os.environ.setdefault("COSMIVO_ENV", "test")
-os.environ.setdefault("COSMIVO_AUTH_MODE", "supabase")
-os.environ.setdefault("SUPABASE_JWT_SECRET", TEST_SUPABASE_JWT_SECRET)
+os.environ["COSMIVO_ENV"] = "test"
+os.environ["COSMIVO_AUTH_MODE"] = "supabase"
+os.environ["COSMIVO_STORAGE_MODE"] = "local"
+os.environ["SUPABASE_JWT_SECRET"] = TEST_SUPABASE_JWT_SECRET
 os.environ.setdefault("COSMIVO_JWT_SECRET", "test-secret-key-at-least-32-characters-long-1234")
 os.environ.setdefault("COSMIVO_PLATFORM_ADMIN_EMAILS", "admin@cosmivo.local")
 
@@ -64,8 +65,10 @@ def mint_supabase_jwt(
 @pytest.fixture()
 def client(tmp_path: Path):
     db_file = tmp_path / "cosmivo_test.db"
+    os.environ["COSMIVO_ENV"] = "test"
     os.environ["COSMIVO_DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
     os.environ["COSMIVO_AUTH_MODE"] = "supabase"
+    os.environ["COSMIVO_STORAGE_MODE"] = "local"
     os.environ["SUPABASE_JWT_SECRET"] = TEST_SUPABASE_JWT_SECRET
     get_settings.cache_clear()
     rate_limiter.reset()
