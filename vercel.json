@@ -9,11 +9,7 @@
       "root": "apps/api",
       "framework": "fastapi",
       "entrypoint": "app.main:app",
-      "includeFiles": [
-        "../../engine/**",
-        "../../packages/**",
-        "../../workers/**"
-      ]
+      "buildCommand": "if [ -d ../../engine ]; then mkdir -p ./packages && rm -rf ./engine ./packages/database ./workers && cp -r ../../engine ./engine && cp -r ../../packages/database ./packages/database && cp -r ../../workers ./workers; elif [ -d engine ] && [ -d apps/api ]; then mkdir -p ./apps/api/packages && rm -rf ./apps/api/engine ./apps/api/packages/database ./apps/api/workers && cp -r ./engine ./apps/api/engine && cp -r ./packages/database ./apps/api/packages/database && cp -r ./workers ./apps/api/workers; fi"
     }
   },
   "rewrites": [
