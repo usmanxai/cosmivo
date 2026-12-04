@@ -5,7 +5,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.errors import CosmivoError
 from app.db.models import (
     Agent,
@@ -13,9 +13,10 @@ from app.db.models import (
     Call,
     Campaign,
     CampaignContact,
-    Consent,
+    ContactConsent,
+    ImportBatch,
     Job,
-    Tenant,
+    Workspace,
 )
 from app.services.audit import record_audit_log
 from app.services.billing import calculate_max_reservation_paise, settle_call_funds
@@ -25,6 +26,8 @@ from app.services.contacts import (
     parse_csv_contacts,
     upsert_contact,
 )
+from app.services.storage import store_private_object
+from packages.database import COSMIVO_STORAGE_BUCKETS
 
 ALLOWED_CAMPAIGN_TRANSITIONS: dict[str, set[str]] = {
     "draft": {"scheduled", "running", "canceled"},
@@ -40,14 +43,14 @@ ALLOWED_CAMPAIGN_TRANSITIONS: dict[str, set[str]] = {
 def create_campaign(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     actor_id: str,
     name: str,
     agent_id: str,
     schedule: dict[str, Any] | None = None,
     retry_policy: dict[str, Any] | None = None,
 ) -> Campaign:
-    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id))
+    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.workspace_id == workspace_id))
     if not agent:
         raise CosmivoError(404, "AGENT_NOT_FOUND", "AI Employee not found")
     if agent.status == "archived":
@@ -62,14 +65,13 @@ def create_campaign(
     version = db.scalar(
         select(AgentVersion).where(
             AgentVersion.id == agent.published_version_id,
-            AgentVersion.tenant_id == tenant_id,
+            AgentVersion.workspace_id == workspace_id,
         )
     )
     if not version:
         raise CosmivoError(404, "AGENT_VERSION_NOT_FOUND", "Published version not found")
 
     policy = retry_policy or {"max_retries": 1, "retry_on": ["busy", "no_answer"], "backoff_minutes": 15}
-    # FR-15: Retry policy restricted to busy/no_answer only
     allowed_retry_reasons = {"busy", "no_answer"}
     retry_on = [r for r in (policy.get("retry_on") or []) if r in allowed_retry_reasons]
     clean_policy = {
@@ -79,7 +81,7 @@ def create_campaign(
     }
 
     campaign = Campaign(
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         name=name.strip(),
         agent_version_id=version.id,
         status="draft",
@@ -90,7 +92,7 @@ def create_campaign(
     db.flush()
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="campaign.create",
         resource_type="campaign",
@@ -105,16 +107,17 @@ def create_campaign(
 def attach_csv_to_campaign(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     actor_id: str,
     campaign_id: str,
     csv_text: str,
     column_mapping: dict[str, str],
     default_consent_purpose: str = "campaign_outreach",
     grant_consent_from_csv: bool = False,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
     campaign = db.scalar(
-        select(Campaign).where(Campaign.id == campaign_id, Campaign.tenant_id == tenant_id)
+        select(Campaign).where(Campaign.id == campaign_id, Campaign.workspace_id == workspace_id)
     )
     if not campaign:
         raise CosmivoError(404, "CAMPAIGN_NOT_FOUND", "Campaign not found")
@@ -130,17 +133,17 @@ def attach_csv_to_campaign(
     for row in parsed["valid_rows"]:
         contact = upsert_contact(
             db,
-            tenant_id=tenant_id,
+            workspace_id=workspace_id,
             phone=row["phone_e164"],
             name=row["name"],
             source="csv_campaign",
             fields=row["fields"],
         )
         if grant_consent_from_csv and row.get("consent_ref"):
-            if not has_valid_consent(db, tenant_id=tenant_id, contact_id=contact.id):
+            if not has_valid_consent(db, workspace_id=workspace_id, contact_id=contact.id):
                 db.add(
-                    Consent(
-                        tenant_id=tenant_id,
+                    ContactConsent(
+                        workspace_id=workspace_id,
                         contact_id=contact.id,
                         purpose=default_consent_purpose,
                         status="granted",
@@ -159,8 +162,8 @@ def attach_csv_to_campaign(
             already_in_campaign += 1
             continue
 
-        suppressed = is_phone_suppressed(db, tenant_id=tenant_id, phone_e164=contact.phone_e164)
-        consented = has_valid_consent(db, tenant_id=tenant_id, contact_id=contact.id)
+        suppressed = is_phone_suppressed(db, workspace_id=workspace_id, phone_e164=contact.phone_e164)
+        consented = has_valid_consent(db, workspace_id=workspace_id, contact_id=contact.id)
 
         if suppressed:
             state = "suppressed"
@@ -177,7 +180,7 @@ def attach_csv_to_campaign(
 
         db.add(
             CampaignContact(
-                tenant_id=tenant_id,
+                workspace_id=workspace_id,
                 campaign_id=campaign.id,
                 contact_id=contact.id,
                 state=state,
@@ -186,14 +189,44 @@ def attach_csv_to_campaign(
             )
         )
 
+    batch = ImportBatch(
+        workspace_id=workspace_id,
+        campaign_id=campaign.id,
+        created_by=actor_id,
+        total_rows=len(parsed["valid_rows"]) + len(parsed["invalid_rows"]) + parsed["duplicate_rows"],
+        valid_rows=len(parsed["valid_rows"]),
+        invalid_rows=len(parsed["invalid_rows"]),
+        eligible_rows=added_eligible,
+        suppressed_rows=excluded_suppressed,
+        no_consent_rows=excluded_no_consent,
+        status="completed",
+        error_summary=parsed["invalid_rows"][:50],
+    )
+    db.add(batch)
+    db.flush()
+
+    cfg = settings or get_settings()
+    bucket, path = store_private_object(
+        settings=cfg,
+        bucket=COSMIVO_STORAGE_BUCKETS["imports"],
+        workspace_id=workspace_id,
+        resource_id=batch.id,
+        filename=f"{batch.id}.csv",
+        content=csv_text.encode("utf-8"),
+        content_type="text/csv; charset=utf-8",
+    )
+    batch.storage_bucket = bucket
+    batch.storage_path = path
+
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="campaign.import_contacts",
         resource_type="campaign",
         resource_id=campaign.id,
         metadata={
+            "import_id": batch.id,
             "added_eligible": added_eligible,
             "excluded_suppressed": excluded_suppressed,
             "excluded_no_consent": excluded_no_consent,
@@ -203,6 +236,7 @@ def attach_csv_to_campaign(
     )
     db.commit()
     return {
+        "import_id": batch.id,
         "campaign_id": campaign.id,
         "added_eligible": added_eligible,
         "excluded_suppressed": excluded_suppressed,
@@ -217,19 +251,19 @@ def compute_campaign_preview(
     db: Session,
     *,
     settings: Settings,
-    tenant_id: str,
+    workspace_id: str,
     campaign_id: str,
 ) -> dict[str, Any]:
     campaign = db.scalar(
-        select(Campaign).where(Campaign.id == campaign_id, Campaign.tenant_id == tenant_id)
+        select(Campaign).where(Campaign.id == campaign_id, Campaign.workspace_id == workspace_id)
     )
     if not campaign:
         raise CosmivoError(404, "CAMPAIGN_NOT_FOUND", "Campaign not found")
 
-    tenant = db.get(Tenant, tenant_id)
+    workspace = db.get(Workspace, workspace_id)
     version = db.get(AgentVersion, campaign.agent_version_id)
-    t_settings = (tenant.settings or {}) if tenant else {}
-    rate_per_min = int(t_settings.get("rate_paise_per_minute", settings.cosmivo_default_rate_paise_per_min))
+    w_settings = (workspace.settings or {}) if workspace else {}
+    rate_per_min = int(w_settings.get("rate_paise_per_minute", settings.cosmivo_default_rate_paise_per_min))
     max_duration = int(((version.config if version else None) or {}).get("max_duration_seconds", 300))
     per_call_max = calculate_max_reservation_paise(max_duration, rate_per_min)
 
@@ -238,7 +272,7 @@ def compute_campaign_preview(
             select(CampaignContact.state, func.count(CampaignContact.id))
             .where(
                 CampaignContact.campaign_id == campaign.id,
-                CampaignContact.tenant_id == tenant_id,
+                CampaignContact.workspace_id == workspace_id,
             )
             .group_by(CampaignContact.state)
         ).all()
@@ -256,13 +290,13 @@ def compute_campaign_preview(
 def apply_campaign_action(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     actor_id: str,
     campaign_id: str,
     action: str,
 ) -> Campaign:
     campaign = db.scalar(
-        select(Campaign).where(Campaign.id == campaign_id, Campaign.tenant_id == tenant_id)
+        select(Campaign).where(Campaign.id == campaign_id, Campaign.workspace_id == workspace_id)
     )
     if not campaign:
         raise CosmivoError(404, "CAMPAIGN_NOT_FOUND", "Campaign not found")
@@ -287,21 +321,20 @@ def apply_campaign_action(
     campaign.status = target
 
     if target == "running":
-        # Enqueue eligible contacts into durable jobs table
         pending_contacts = db.scalars(
             select(CampaignContact).where(
                 CampaignContact.campaign_id == campaign.id,
-                CampaignContact.tenant_id == tenant_id,
+                CampaignContact.workspace_id == workspace_id,
                 CampaignContact.state == "pending",
             )
         ).all()
         for cc in pending_contacts:
             cc.state = "queued"
             dedupe = f"campaign:{campaign.id}:contact:{cc.contact_id}:attempt:{cc.attempts + 1}"
-            if not db.scalar(select(Job).where(Job.tenant_id == tenant_id, Job.dedupe_key == dedupe)):
+            if not db.scalar(select(Job).where(Job.workspace_id == workspace_id, Job.dedupe_key == dedupe)):
                 db.add(
                     Job(
-                        tenant_id=tenant_id,
+                        workspace_id=workspace_id,
                         kind="dispatch_campaign_call",
                         payload={
                             "campaign_id": campaign.id,
@@ -315,11 +348,10 @@ def apply_campaign_action(
                 )
 
     elif target == "canceled":
-        # FR-14: Cancel stops dispatch and releases queued reservations
         queued_cc = db.scalars(
             select(CampaignContact).where(
                 CampaignContact.campaign_id == campaign.id,
-                CampaignContact.tenant_id == tenant_id,
+                CampaignContact.workspace_id == workspace_id,
                 CampaignContact.state.in_(["pending", "queued", "retry_scheduled"]),
             )
         ).all()
@@ -328,7 +360,7 @@ def apply_campaign_action(
 
         queued_jobs = db.scalars(
             select(Job).where(
-                Job.tenant_id == tenant_id,
+                Job.workspace_id == workspace_id,
                 Job.status == "queued",
                 Job.kind == "dispatch_campaign_call",
             )
@@ -339,7 +371,7 @@ def apply_campaign_action(
 
         reserved_calls = db.scalars(
             select(Call).where(
-                Call.tenant_id == tenant_id,
+                Call.workspace_id == workspace_id,
                 Call.campaign_id == campaign.id,
                 Call.status.in_(["queued", "reserved"]),
             )
@@ -350,7 +382,7 @@ def apply_campaign_action(
             if reserved_amt > 0:
                 settle_call_funds(
                     db,
-                    tenant_id=tenant_id,
+                    workspace_id=workspace_id,
                     call_id=call.id,
                     reserved_paise=reserved_amt,
                     actual_charge_paise=0,
@@ -359,7 +391,7 @@ def apply_campaign_action(
 
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action=f"campaign.{action}",
         resource_type="campaign",

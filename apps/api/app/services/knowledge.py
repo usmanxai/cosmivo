@@ -7,16 +7,19 @@ from hashlib import blake2b
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings, get_settings
 from app.core.errors import CosmivoError
-from app.db.models import Agent, KnowledgeChunk, KnowledgeSource
+from app.db.models import Agent, AgentKnowledgeSource, KnowledgeChunk, KnowledgeSource
 from app.services.audit import record_audit_log
+from app.services.storage import delete_private_object, store_private_object
+from packages.database import COSMIVO_STORAGE_BUCKETS, EMBEDDING_DIMENSION
 
 _WORD_RE = re.compile(r"[a-zA-Z0-9\u0900-\u097F\u0C00-\u0C7F]+")
-EMBEDDING_DIM = 384
+EMBEDDING_DIM = EMBEDDING_DIMENSION
 
 
 def compute_text_embedding(text: str, dim: int = EMBEDDING_DIM) -> list[float]:
-    """Deterministic normalized bag-of-tokens hash projection for local/SQLite and pgvector parity."""
+    """Deterministic normalized projection for pgvector (Supabase) and SQLite parity."""
     vec = [0.0] * dim
     tokens = _WORD_RE.findall(text.lower())
     if not tokens:
@@ -66,7 +69,7 @@ def _rebuild_chunks(db: Session, source: KnowledgeSource) -> int:
     existing = db.scalars(
         select(KnowledgeChunk).where(
             KnowledgeChunk.source_id == source.id,
-            KnowledgeChunk.tenant_id == source.tenant_id,
+            KnowledgeChunk.workspace_id == source.workspace_id,
         )
     ).all()
     for chunk in existing:
@@ -77,7 +80,7 @@ def _rebuild_chunks(db: Session, source: KnowledgeSource) -> int:
     for idx, part in enumerate(parts):
         db.add(
             KnowledgeChunk(
-                tenant_id=source.tenant_id,
+                workspace_id=source.workspace_id,
                 source_id=source.id,
                 chunk_index=idx,
                 content=part,
@@ -91,36 +94,64 @@ def _rebuild_chunks(db: Session, source: KnowledgeSource) -> int:
 def create_knowledge_source(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     actor_id: str,
     title: str,
     content: str,
     agent_id: str | None = None,
+    source_type: str = "text",
+    filename: str | None = None,
+    settings: Settings | None = None,
 ) -> tuple[KnowledgeSource, int]:
     if agent_id:
-        agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id))
+        agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.workspace_id == workspace_id))
         if not agent:
             raise CosmivoError(404, "AGENT_NOT_FOUND", "Target AI Employee not found in workspace")
 
+    clean_content = content.strip()
     source = KnowledgeSource(
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         agent_id=agent_id,
         title=title.strip(),
-        type="text",
-        content_ref=content.strip(),
+        type=source_type,
+        content_ref=clean_content,
         status="ready",
     )
     db.add(source)
     db.flush()
+
+    if agent_id:
+        db.add(
+            AgentKnowledgeSource(
+                workspace_id=workspace_id,
+                agent_id=agent_id,
+                source_id=source.id,
+            )
+        )
+
+    if filename or source_type == "document":
+        cfg = settings or get_settings()
+        bucket, path = store_private_object(
+            settings=cfg,
+            bucket=COSMIVO_STORAGE_BUCKETS["knowledge"],
+            workspace_id=workspace_id,
+            resource_id=source.id,
+            filename=filename or f"{source.id}.txt",
+            content=clean_content.encode("utf-8"),
+            content_type="text/plain; charset=utf-8",
+        )
+        source.storage_bucket = bucket
+        source.storage_path = path
+
     chunk_count = _rebuild_chunks(db, source)
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="knowledge_source.create",
         resource_type="knowledge_source",
         resource_id=source.id,
-        metadata={"title": source.title, "chunk_count": chunk_count},
+        metadata={"title": source.title, "chunk_count": chunk_count, "storage_path": source.storage_path},
     )
     db.commit()
     db.refresh(source)
@@ -130,17 +161,18 @@ def create_knowledge_source(
 def update_knowledge_source(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     actor_id: str,
     source_id: str,
     title: str | None = None,
     content: str | None = None,
     agent_id: str | None = None,
+    settings: Settings | None = None,
 ) -> tuple[KnowledgeSource, int]:
     source = db.scalar(
         select(KnowledgeSource).where(
             KnowledgeSource.id == source_id,
-            KnowledgeSource.tenant_id == tenant_id,
+            KnowledgeSource.workspace_id == workspace_id,
         )
     )
     if not source:
@@ -150,7 +182,7 @@ def update_knowledge_source(
         if agent_id == "":
             source.agent_id = None
         else:
-            agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id))
+            agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.workspace_id == workspace_id))
             if not agent:
                 raise CosmivoError(404, "AGENT_NOT_FOUND", "Target AI Employee not found")
             source.agent_id = agent_id
@@ -159,11 +191,22 @@ def update_knowledge_source(
         source.title = title.strip()
     if content is not None:
         source.content_ref = content.strip()
+        if source.storage_bucket and source.storage_path:
+            cfg = settings or get_settings()
+            store_private_object(
+                settings=cfg,
+                bucket=source.storage_bucket,
+                workspace_id=workspace_id,
+                resource_id=source.id,
+                filename=source.storage_path.split("/")[-1],
+                content=source.content_ref.encode("utf-8"),
+                content_type="text/plain; charset=utf-8",
+            )
 
     chunk_count = _rebuild_chunks(db, source)
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="knowledge_source.update",
         resource_type="knowledge_source",
@@ -178,24 +221,42 @@ def update_knowledge_source(
 def delete_knowledge_source(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     actor_id: str,
     source_id: str,
+    settings: Settings | None = None,
 ) -> None:
     source = db.scalar(
         select(KnowledgeSource).where(
             KnowledgeSource.id == source_id,
-            KnowledgeSource.tenant_id == tenant_id,
+            KnowledgeSource.workspace_id == workspace_id,
         )
     )
     if not source:
         raise CosmivoError(404, "KNOWLEDGE_SOURCE_NOT_FOUND", "Knowledge source not found")
 
-    # Explicitly purge chunks as well as cascade
+    if source.storage_bucket and source.storage_path:
+        cfg = settings or get_settings()
+        delete_private_object(
+            settings=cfg,
+            bucket=source.storage_bucket,
+            workspace_id=workspace_id,
+            object_path=source.storage_path,
+        )
+
+    links = db.scalars(
+        select(AgentKnowledgeSource).where(
+            AgentKnowledgeSource.source_id == source.id,
+            AgentKnowledgeSource.workspace_id == workspace_id,
+        )
+    ).all()
+    for link in links:
+        db.delete(link)
+
     chunks = db.scalars(
         select(KnowledgeChunk).where(
             KnowledgeChunk.source_id == source.id,
-            KnowledgeChunk.tenant_id == tenant_id,
+            KnowledgeChunk.workspace_id == workspace_id,
         )
     ).all()
     for c in chunks:
@@ -203,7 +264,7 @@ def delete_knowledge_source(
     db.delete(source)
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="knowledge_source.delete",
         resource_type="knowledge_source",
@@ -213,16 +274,16 @@ def delete_knowledge_source(
     db.commit()
 
 
-def search_tenant_knowledge(
+def search_workspace_knowledge(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     query: str,
     source_ids: list[str] | None = None,
     top_k: int = 4,
     min_score: float = 0.14,
 ) -> list[dict]:
-    """Retrieve grounded chunks strictly scoped to tenant_id."""
+    """Retrieve grounded chunks strictly scoped to workspace_id."""
     q_tokens = set(_WORD_RE.findall(query.lower()))
     if not q_tokens:
         return []
@@ -232,8 +293,8 @@ def search_tenant_knowledge(
         select(KnowledgeChunk, KnowledgeSource.title)
         .join(KnowledgeSource, KnowledgeSource.id == KnowledgeChunk.source_id)
         .where(
-            KnowledgeChunk.tenant_id == tenant_id,
-            KnowledgeSource.tenant_id == tenant_id,
+            KnowledgeChunk.workspace_id == workspace_id,
+            KnowledgeSource.workspace_id == workspace_id,
         )
     )
     if source_ids:

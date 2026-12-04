@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import type { Workspace } from '@cosmivo/types';
@@ -8,6 +8,7 @@ import { BrandLogo } from '@/components/BrandLogo';
 import { Button, Card, StatusFeedback } from '@/components/ui/primitives';
 import { ApiClientError, apiFetch } from '@/lib/api';
 import { useAuth, type AuthUser } from '@/lib/auth-context';
+import { getSupabaseClient, isSupabaseClientConfigured } from '@/lib/supabase';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -15,13 +16,52 @@ export default function LoginPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [needsVerify, setNeedsVerify] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+  const supabaseEnabled = isSupabaseClientConfigured();
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('verified') === '1') {
+      setInfo('Email verified. Sign in to continue into your workspace.');
+    }
+  }, []);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
+    setInfo(null);
+    setNeedsVerify(false);
     setLoading(true);
     try {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const { data, error: supaErr } = await supabase.auth.signInWithPassword({
+          email,
+          password,
+        });
+        if (supaErr || !data.session?.access_token) {
+          const msg = supaErr?.message ?? 'Invalid email or password';
+          if (msg.toLowerCase().includes('confirm')) {
+            setNeedsVerify(true);
+          }
+          throw new Error(msg);
+        }
+        const meRes = await apiFetch<{ user: AuthUser; workspaces: Workspace[] }>('/auth/me', {
+          token: data.session.access_token,
+        });
+        setSession(data.session.access_token, meRes.user, meRes.workspaces);
+        if (!meRes.user.email_verified || meRes.workspaces.length === 0) {
+          router.push('/onboarding');
+        } else {
+          router.push('/dashboard');
+        }
+        return;
+      }
+
       const res = await apiFetch<{
         access_token: string;
         user: AuthUser;
@@ -39,11 +79,56 @@ export default function LoginPage() {
     } catch (err) {
       if (err instanceof ApiClientError) {
         setError(err.message);
+      } else if (err instanceof Error) {
+        setError(err.message);
       } else {
         setError('Unable to reach Cosmivo API. Ensure the backend server is running.');
       }
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleResendVerification() {
+    const supabase = getSupabaseClient();
+    if (!supabase || !email) return;
+    setResending(true);
+    setError(null);
+    try {
+      const { error: resendErr } = await supabase.auth.resend({
+        type: 'signup',
+        email,
+        options: {
+          emailRedirectTo:
+            typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : undefined,
+        },
+      });
+      if (resendErr) throw new Error(resendErr.message);
+      setInfo(`Verification email re-sent to ${email}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to resend verification email');
+    } finally {
+      setResending(false);
+    }
+  }
+
+  async function handleResetPassword() {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+    if (!email.trim()) {
+      setError('Enter your work email above first to receive a password reset link.');
+      return;
+    }
+    setError(null);
+    setInfo(null);
+    const { error: resetErr } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+      redirectTo:
+        typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : undefined,
+    });
+    if (resetErr) {
+      setError(resetErr.message);
+    } else {
+      setInfo(`Password reset link sent to ${email.trim()}.`);
     }
   }
 
@@ -56,11 +141,18 @@ export default function LoginPage() {
         <Card>
           <h1 className="text-xl font-semibold text-[#173F32]">Sign in to Cosmivo</h1>
           <p className="mt-1 text-sm text-[#4E5E55]">
-            Access your workspace, AI employees, and call records.
+            Access your AI calling workspace, voice agents, and call logs.
           </p>
 
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
             <StatusFeedback type="error" message={error} />
+            <StatusFeedback type="success" message={info} />
+            {!supabaseEnabled ? (
+              <StatusFeedback
+                type="info"
+                message="Supabase client keys (NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY) are not set yet in apps/web/.env.local."
+              />
+            ) : null}
 
             <div>
               <label htmlFor="email" className="block text-sm font-medium text-[#173F32]">
@@ -95,6 +187,29 @@ export default function LoginPage() {
               Sign in
             </Button>
           </form>
+
+          {supabaseEnabled ? (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={handleResetPassword}
+                className="text-xs font-medium text-[#173F32] hover:underline"
+              >
+                Forgot password?
+              </button>
+              {needsVerify ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  loading={resending}
+                  onClick={handleResendVerification}
+                >
+                  Resend confirmation email
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
 
           <p className="mt-5 text-center text-sm text-[#4E5E55]">
             New to the Cosmivo pilot?{' '}

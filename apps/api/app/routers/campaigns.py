@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.core.deps import TenantContext, get_tenant_context, require_roles
+from app.core.deps import WorkspaceContext, get_workspace_context, require_roles
 from app.core.errors import CosmivoError
 from app.db.models import AgentVersion, Campaign, CampaignContact, Contact
 from app.db.session import get_db
@@ -40,12 +40,12 @@ class AttachCampaignCsvRequest(BaseModel):
 
 def _serialize_campaign(db: Session, settings: Settings, campaign: Campaign) -> dict[str, Any]:
     preview = compute_campaign_preview(
-        db, settings=settings, tenant_id=campaign.tenant_id, campaign_id=campaign.id
+        db, settings=settings, workspace_id=campaign.workspace_id, campaign_id=campaign.id
     )
     version = db.get(AgentVersion, campaign.agent_version_id)
     return {
         "id": campaign.id,
-        "tenant_id": campaign.tenant_id,
+        "workspace_id": campaign.workspace_id,
         "name": campaign.name,
         "agent_version_id": campaign.agent_version_id,
         "agent_id": version.agent_id if version else None,
@@ -65,11 +65,11 @@ def _serialize_campaign(db: Session, settings: Settings, campaign: Campaign) -> 
 def list_campaigns(
     status: str | None = Query(default=None),
     limit: int = Query(default=25, ge=1, le=100),
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict:
-    stmt = select(Campaign).where(Campaign.tenant_id == ctx.tenant_id)
+    stmt = select(Campaign).where(Campaign.workspace_id == ctx.workspace_id)
     if status:
         stmt = stmt.where(Campaign.status == status)
     rows = db.scalars(stmt.order_by(Campaign.created_at.desc()).limit(limit)).all()
@@ -80,13 +80,13 @@ def list_campaigns(
 @router.post("", status_code=201)
 def create_draft_campaign(
     body: CreateCampaignRequest,
-    ctx: TenantContext = Depends(require_roles("owner", "admin", "operator")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin", "operator")),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict:
     campaign = create_campaign(
         db,
-        tenant_id=ctx.tenant_id,
+        workspace_id=ctx.workspace_id,
         actor_id=ctx.actor_id,
         name=body.name,
         agent_id=body.agent_id,
@@ -99,12 +99,12 @@ def create_draft_campaign(
 @router.get("/{campaign_id}")
 def get_campaign_detail(
     campaign_id: str,
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict:
     campaign = db.scalar(
-        select(Campaign).where(Campaign.id == campaign_id, Campaign.tenant_id == ctx.tenant_id)
+        select(Campaign).where(Campaign.id == campaign_id, Campaign.workspace_id == ctx.workspace_id)
     )
     if not campaign:
         raise CosmivoError(404, "CAMPAIGN_NOT_FOUND", "Campaign not found")
@@ -114,7 +114,7 @@ def get_campaign_detail(
         .join(Contact, Contact.id == CampaignContact.contact_id)
         .where(
             CampaignContact.campaign_id == campaign.id,
-            CampaignContact.tenant_id == ctx.tenant_id,
+            CampaignContact.workspace_id == ctx.workspace_id,
         )
         .order_by(CampaignContact.created_at.desc())
         .limit(100)
@@ -141,30 +141,32 @@ def get_campaign_detail(
 def import_campaign_contacts(
     campaign_id: str,
     body: AttachCampaignCsvRequest,
-    ctx: TenantContext = Depends(require_roles("owner", "admin", "operator")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin", "operator")),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict:
     return attach_csv_to_campaign(
         db,
-        tenant_id=ctx.tenant_id,
+        workspace_id=ctx.workspace_id,
         actor_id=ctx.actor_id,
         campaign_id=campaign_id,
         csv_text=body.csv_text,
         column_mapping=body.column_mapping,
         default_consent_purpose=body.default_consent_purpose,
         grant_consent_from_csv=body.grant_consent_from_csv,
+        settings=settings,
     )
 
 
 @router.post("/{campaign_id}/preview")
 def preview_campaign_cost(
     campaign_id: str,
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict:
     return compute_campaign_preview(
-        db, settings=settings, tenant_id=ctx.tenant_id, campaign_id=campaign_id
+        db, settings=settings, workspace_id=ctx.workspace_id, campaign_id=campaign_id
     )
 
 
@@ -172,13 +174,13 @@ def preview_campaign_cost(
 def transition_campaign(
     campaign_id: str,
     action: str,
-    ctx: TenantContext = Depends(require_roles("owner", "admin", "operator")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin", "operator")),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict:
     campaign = apply_campaign_action(
         db,
-        tenant_id=ctx.tenant_id,
+        workspace_id=ctx.workspace_id,
         actor_id=ctx.actor_id,
         campaign_id=campaign_id,
         action=action,

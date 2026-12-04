@@ -7,9 +7,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.core.deps import TenantContext, get_tenant_context
+from app.core.deps import WorkspaceContext, get_workspace_context
 from app.core.errors import CosmivoError
-from app.db.models import Call, CallArtifact, LedgerEntry, Wallet
+from app.db.models import Call, CallOutcome, UsageRecord, Wallet, WalletLedger
 from app.db.session import get_db
 
 router = APIRouter(tags=["Wallet, Ledger & Analytics"])
@@ -17,25 +17,27 @@ router = APIRouter(tags=["Wallet, Ledger & Analytics"])
 
 @router.get("/wallet")
 def get_wallet(
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict:
     wallet = db.scalar(
-        select(Wallet).where(Wallet.tenant_id == ctx.tenant_id, Wallet.currency == "INR")
+        select(Wallet).where(Wallet.workspace_id == ctx.workspace_id, Wallet.currency == "INR")
     )
     if not wallet:
-        wallet = Wallet(tenant_id=ctx.tenant_id, currency="INR", available_paise=0, reserved_paise=0)
+        wallet = Wallet(workspace_id=ctx.workspace_id, currency="INR", available_paise=0, reserved_paise=0)
         db.add(wallet)
         db.commit()
         db.refresh(wallet)
 
     rate = int(
-        (ctx.tenant_settings or {}).get("rate_paise_per_minute", settings.cosmivo_default_rate_paise_per_min)
+        (ctx.workspace_settings or {}).get(
+            "rate_paise_per_minute", settings.cosmivo_default_rate_paise_per_min
+        )
     )
     return {
         "id": wallet.id,
-        "tenant_id": wallet.tenant_id,
+        "workspace_id": wallet.workspace_id,
         "currency": wallet.currency,
         "available_paise": wallet.available_paise,
         "reserved_paise": wallet.reserved_paise,
@@ -48,18 +50,19 @@ def get_wallet(
 @router.get("/ledger")
 def list_ledger_entries(
     limit: int = Query(default=25, ge=1, le=100),
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ) -> dict:
     rows = db.scalars(
-        select(LedgerEntry)
-        .where(LedgerEntry.tenant_id == ctx.tenant_id)
-        .order_by(LedgerEntry.created_at.desc())
+        select(WalletLedger)
+        .where(WalletLedger.workspace_id == ctx.workspace_id)
+        .order_by(WalletLedger.created_at.desc())
         .limit(limit)
     ).all()
     items = [
         {
             "id": row.id,
+            "workspace_id": row.workspace_id,
             "wallet_id": row.wallet_id,
             "call_id": row.call_id,
             "type": row.type,
@@ -73,9 +76,38 @@ def list_ledger_entries(
     return {"items": items, "total": len(items)}
 
 
+@router.get("/usage-records")
+def list_usage_records(
+    limit: int = Query(default=25, ge=1, le=100),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
+    db: Session = Depends(get_db),
+) -> dict:
+    rows = db.scalars(
+        select(UsageRecord)
+        .where(UsageRecord.workspace_id == ctx.workspace_id)
+        .order_by(UsageRecord.settled_at.desc())
+        .limit(limit)
+    ).all()
+    items = [
+        {
+            "id": u.id,
+            "workspace_id": u.workspace_id,
+            "call_id": u.call_id,
+            "wallet_id": u.wallet_id,
+            "billable_seconds": u.billable_seconds,
+            "rate_paise_per_minute": u.rate_paise_per_minute,
+            "amount_paise": u.amount_paise,
+            "currency": u.currency,
+            "settled_at": u.settled_at.isoformat(),
+        }
+        for u in rows
+    ]
+    return {"items": items, "total": len(items)}
+
+
 @router.post("/payments/orders")
 def create_payment_order_p1(
-    _: TenantContext = Depends(get_tenant_context),
+    _: WorkspaceContext = Depends(get_workspace_context),
 ) -> dict:
     """FR-34 is P1 commercial scope; explicitly unavailable in P0 pilot."""
     raise CosmivoError(
@@ -88,14 +120,14 @@ def create_payment_order_p1(
 @router.get("/analytics/overview")
 def analytics_overview(
     days: int = Query(default=30, ge=1, le=90),
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict:
     """FR-24: Metrics strictly derived from persisted call records and finalized ledger."""
     since = datetime.now(UTC) - timedelta(days=days)
     calls = db.scalars(
-        select(Call).where(Call.tenant_id == ctx.tenant_id, Call.created_at >= since)
+        select(Call).where(Call.workspace_id == ctx.workspace_id, Call.created_at >= since)
     ).all()
 
     total_calls = len(calls)
@@ -107,25 +139,25 @@ def analytics_overview(
     for c in calls:
         status_counts[c.status] = status_counts.get(c.status, 0) + 1
 
-    artifacts = db.scalars(
-        select(CallArtifact).where(
-            CallArtifact.tenant_id == ctx.tenant_id,
-            CallArtifact.created_at >= since,
+    outcomes_rows = db.scalars(
+        select(CallOutcome).where(
+            CallOutcome.workspace_id == ctx.workspace_id,
+            CallOutcome.created_at >= since,
         )
     ).all()
     outcomes: dict[str, int] = {}
     review_required_count = 0
-    for art in artifacts:
-        outcomes[art.disposition] = outcomes.get(art.disposition, 0) + 1
-        if art.review_required:
+    for out in outcomes_rows:
+        outcomes[out.disposition] = outcomes.get(out.disposition, 0) + 1
+        if out.review_required:
             review_required_count += 1
 
     finalized_spend_paise = int(
         db.scalar(
-            select(func.coalesce(func.sum(LedgerEntry.amount_paise), 0)).where(
-                LedgerEntry.tenant_id == ctx.tenant_id,
-                LedgerEntry.type == "settle",
-                LedgerEntry.created_at >= since,
+            select(func.coalesce(func.sum(WalletLedger.amount_paise), 0)).where(
+                WalletLedger.workspace_id == ctx.workspace_id,
+                WalletLedger.type == "settle",
+                WalletLedger.created_at >= since,
             )
         )
         or 0

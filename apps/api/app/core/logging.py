@@ -16,7 +16,7 @@ agent_version_id_ctx: ContextVar[str] = ContextVar("agent_version_id", default="
 _PHONE_PATTERN = re.compile(r"(\+?\d[\d\-\s]{6,}\d)")
 _EMAIL_PATTERN = re.compile(r"([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})")
 _SECRET_PATTERN = re.compile(
-    r"(csmv_(?:live|test)_[A-Za-z0-9_\-]+|Bearer\s+[A-Za-z0-9\-._~+/]+=*|AIza[0-9A-Za-z\-_]{20,}|sk-[A-Za-z0-9]{16,})"
+    r"(csmv_(?:live|test)_[A-Za-z0-9_\-]+|sb_secret_[A-Za-z0-9_\-]+|Bearer\s+[A-Za-z0-9\-._~+/]+=*|AIza[0-9A-Za-z\-_]{20,}|sk-[A-Za-z0-9]{16,})"
 )
 _SENSITIVE_KEYS = {
     "password",

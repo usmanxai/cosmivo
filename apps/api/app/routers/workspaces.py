@@ -11,15 +11,16 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.core.deps import (
     AuthContext,
-    TenantContext,
+    WorkspaceContext,
     get_current_user,
-    get_tenant_context,
+    get_workspace_context,
     require_roles,
 )
 from app.core.errors import CosmivoError
-from app.db.models import Membership, Tenant, User, Wallet
+from app.db.models import Profile, Wallet, Workspace, WorkspaceMember
 from app.db.session import get_db
 from app.services.audit import record_audit_log
+from app.services.billing import ensure_rate_snapshot
 
 router = APIRouter(prefix="/workspaces", tags=["Workspaces"])
 
@@ -58,15 +59,15 @@ def _validate_timezone(tz: str) -> str:
         ) from exc
 
 
-def _serialize_workspace(tenant: Tenant, role: str) -> dict:
+def _serialize_workspace(workspace: Workspace, role: str) -> dict:
     return {
-        "id": tenant.id,
-        "name": tenant.name,
-        "status": tenant.status,
-        "timezone": tenant.timezone,
-        "settings": tenant.settings or {},
+        "id": workspace.id,
+        "name": workspace.name,
+        "status": workspace.status,
+        "timezone": workspace.timezone,
+        "settings": workspace.settings or {},
         "role": role,
-        "created_at": tenant.created_at.isoformat(),
+        "created_at": workspace.created_at.isoformat(),
     }
 
 
@@ -76,12 +77,12 @@ def list_workspaces(
     db: Session = Depends(get_db),
 ) -> dict:
     rows = db.execute(
-        select(Membership, Tenant)
-        .join(Tenant, Tenant.id == Membership.tenant_id)
-        .where(Membership.user_id == current.user_id, Membership.status == "active")
-        .order_by(Membership.created_at.asc())
+        select(WorkspaceMember, Workspace)
+        .join(Workspace, Workspace.id == WorkspaceMember.workspace_id)
+        .where(WorkspaceMember.user_id == current.user_id, WorkspaceMember.status == "active")
+        .order_by(WorkspaceMember.created_at.asc())
     ).all()
-    items = [_serialize_workspace(tenant, membership.role) for membership, tenant in rows]
+    items = [_serialize_workspace(ws, member.role) for member, ws in rows]
     return {"items": items, "total": len(items)}
 
 
@@ -111,69 +112,76 @@ def create_workspace(
         "daily_spend_limit_paise": None,
         "rate_paise_per_minute": settings.cosmivo_default_rate_paise_per_min,
     }
-    tenant = Tenant(
+    workspace = Workspace(
         name=body.name.strip(),
         status="active",
         timezone=tz,
         settings=default_settings,
+        created_by=current.user_id,
     )
-    db.add(tenant)
+    db.add(workspace)
     db.flush()
 
-    membership = Membership(
-        tenant_id=tenant.id,
+    member = WorkspaceMember(
+        workspace_id=workspace.id,
         user_id=current.user_id,
         role="owner",
         status="active",
     )
     wallet = Wallet(
-        tenant_id=tenant.id,
+        workspace_id=workspace.id,
         currency="INR",
         available_paise=0,
         reserved_paise=0,
     )
-    db.add(membership)
+    db.add(member)
     db.add(wallet)
+    ensure_rate_snapshot(
+        db,
+        workspace_id=workspace.id,
+        rate_paise_per_minute=settings.cosmivo_default_rate_paise_per_min,
+        created_by=current.user_id,
+    )
     record_audit_log(
         db,
-        tenant_id=tenant.id,
+        workspace_id=workspace.id,
         actor_id=current.user_id,
         action="workspace.create",
-        resource_type="tenant",
-        resource_id=tenant.id,
-        metadata={"name": tenant.name, "timezone": tenant.timezone},
+        resource_type="workspace",
+        resource_id=workspace.id,
+        metadata={"name": workspace.name, "timezone": workspace.timezone},
     )
     db.commit()
-    db.refresh(tenant)
-    return _serialize_workspace(tenant, "owner")
+    db.refresh(workspace)
+    return _serialize_workspace(workspace, "owner")
 
 
 @router.get("/current")
 def get_current_workspace(
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ) -> dict:
-    tenant = db.get(Tenant, ctx.tenant_id)
-    if not tenant:
+    workspace = db.get(Workspace, ctx.workspace_id)
+    if not workspace:
         raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Workspace not found")
-    return _serialize_workspace(tenant, ctx.role)
+    return _serialize_workspace(workspace, ctx.role)
 
 
 @router.patch("/current")
 def update_current_workspace(
     body: UpdateWorkspaceRequest,
-    ctx: TenantContext = Depends(require_roles("owner", "admin")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin")),
     db: Session = Depends(get_db),
 ) -> dict:
-    tenant = db.get(Tenant, ctx.tenant_id)
-    if not tenant:
+    workspace = db.get(Workspace, ctx.workspace_id)
+    if not workspace:
         raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Workspace not found")
 
-    merged = dict(tenant.settings or {})
+    merged = dict(workspace.settings or {})
     if body.name is not None:
-        tenant.name = body.name.strip()
+        workspace.name = body.name.strip()
     if body.timezone is not None:
-        tenant.timezone = _validate_timezone(body.timezone)
+        workspace.timezone = _validate_timezone(body.timezone)
     if body.calling_window_start is not None:
         if not _TIME_RE.match(body.calling_window_start):
             raise CosmivoError(422, "VALIDATION_ERROR", "calling_window_start must be HH:MM")
@@ -195,42 +203,42 @@ def update_current_workspace(
     if body.daily_spend_limit_paise is not None:
         merged["daily_spend_limit_paise"] = body.daily_spend_limit_paise
 
-    tenant.settings = merged
+    workspace.settings = merged
     record_audit_log(
         db,
-        tenant_id=tenant.id,
+        workspace_id=workspace.id,
         actor_id=ctx.actor_id,
         action="workspace.update",
-        resource_type="tenant",
-        resource_id=tenant.id,
+        resource_type="workspace",
+        resource_id=workspace.id,
         metadata={"updated_fields": body.model_dump(exclude_none=True)},
     )
     db.commit()
-    db.refresh(tenant)
-    return _serialize_workspace(tenant, ctx.role)
+    db.refresh(workspace)
+    return _serialize_workspace(workspace, ctx.role)
 
 
 @router.get("/members")
 def list_workspace_members(
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ) -> dict:
     rows = db.execute(
-        select(Membership, User)
-        .join(User, User.id == Membership.user_id)
-        .where(Membership.tenant_id == ctx.tenant_id)
-        .order_by(Membership.created_at.asc())
+        select(WorkspaceMember, Profile)
+        .join(Profile, Profile.id == WorkspaceMember.user_id)
+        .where(WorkspaceMember.workspace_id == ctx.workspace_id)
+        .order_by(WorkspaceMember.created_at.asc())
     ).all()
     items = [
         {
             "id": m.id,
-            "user_id": u.id,
-            "email": u.email,
-            "full_name": u.full_name,
+            "user_id": p.id,
+            "email": p.email,
+            "full_name": p.full_name,
             "role": m.role,
             "status": m.status,
             "created_at": m.created_at.isoformat(),
         }
-        for m, u in rows
+        for m, p in rows
     ]
     return {"items": items, "total": len(items)}

@@ -7,16 +7,18 @@ import { BrandLogo } from '@/components/BrandLogo';
 import { Badge, Button, Card, LoadingState, StatusFeedback } from '@/components/ui/primitives';
 import { ApiClientError, apiFetch } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
+import { getSupabaseClient, isSupabaseClientConfigured } from '@/lib/supabase';
 
 export default function OnboardingPage() {
   const router = useRouter();
-  const { token, user, workspaces, loading, refreshMe } = useAuth();
+  const { token, user, workspaces, loading, setSession, refreshMe } = useAuth();
   const [verifyToken, setVerifyToken] = useState('');
   const [workspaceName, setWorkspaceName] = useState('');
   const [useCase, setUseCase] = useState('consented_lead_followup');
   const [timezone, setTimezone] = useState('Asia/Kolkata');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
+  const supabaseEnabled = isSupabaseClientConfigured();
 
   useEffect(() => {
     if (!loading && (!token || !user)) {
@@ -107,23 +109,88 @@ export default function OnboardingPage() {
             </Badge>
           </div>
           {!user.email_verified ? (
-            <form onSubmit={handleVerifyEmail} className="mt-4 space-y-3">
-              <p className="text-sm text-[#4E5E55]">
-                Enter the verification token issued for <span className="font-medium">{user.email}</span>.
-                In local development mode, your token is pre-filled automatically.
-              </p>
-              <input
-                type="text"
-                required
-                value={verifyToken}
-                onChange={(e) => setVerifyToken(e.target.value)}
-                placeholder="Verification token"
-                className="w-full rounded-lg border border-[#DDD6C8] bg-[#FFFFFF] px-3 py-2 font-mono text-sm"
-              />
-              <Button type="submit" loading={submitting}>
-                Verify email
-              </Button>
-            </form>
+            supabaseEnabled ? (
+              <div className="mt-4 space-y-3">
+                <p className="text-sm text-[#4E5E55]">
+                  Please confirm your email via the link sent by Supabase Auth to{' '}
+                  <span className="font-medium">{user.email}</span>, then refresh your status.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    loading={submitting}
+                    onClick={async () => {
+                      const supabase = getSupabaseClient();
+                      if (!supabase) return;
+                      setSubmitting(true);
+                      setFeedback(null);
+                      const { error: resendErr } = await supabase.auth.resend({
+                        type: 'signup',
+                        email: user.email,
+                        options: {
+                          emailRedirectTo:
+                            typeof window !== 'undefined'
+                              ? `${window.location.origin}/auth/callback`
+                              : undefined,
+                        },
+                      });
+                      setSubmitting(false);
+                      setFeedback(
+                        resendErr
+                          ? { type: 'error', msg: resendErr.message }
+                          : { type: 'success', msg: `Confirmation email sent to ${user.email}.` },
+                      );
+                    }}
+                  >
+                    Resend confirmation email
+                  </Button>
+                  <Button
+                    type="button"
+                    loading={submitting}
+                    onClick={async () => {
+                      const supabase = getSupabaseClient();
+                      if (!supabase) return;
+                      setSubmitting(true);
+                      setFeedback(null);
+                      const { data } = await supabase.auth.refreshSession();
+                      const freshToken = data.session?.access_token;
+                      if (freshToken) {
+                        const meRes = await apiFetch<{ user: typeof user; workspaces: typeof workspaces }>(
+                          '/auth/me',
+                          { token: freshToken },
+                        );
+                        setSession(freshToken, meRes.user, meRes.workspaces);
+                      } else {
+                        await refreshMe();
+                      }
+                      setSubmitting(false);
+                    }}
+                  >
+                    Refresh verification status
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleVerifyEmail} className="mt-4 space-y-3">
+                <p className="text-sm text-[#4E5E55]">
+                  Enter the verification token issued for{' '}
+                  <span className="font-medium">{user.email}</span>. In local development mode, your
+                  token is pre-filled automatically.
+                </p>
+                <input
+                  type="text"
+                  required
+                  value={verifyToken}
+                  onChange={(e) => setVerifyToken(e.target.value)}
+                  placeholder="Verification token"
+                  className="w-full rounded-lg border border-[#DDD6C8] bg-[#FFFFFF] px-3 py-2 font-mono text-sm"
+                />
+                <Button type="submit" loading={submitting}>
+                  Verify email
+                </Button>
+              </form>
+            )
           ) : (
             <p className="mt-2 flex items-center gap-2 text-sm text-[#2F6B4F]">
               <CheckCircle2 className="h-4 w-4" />
@@ -135,7 +202,7 @@ export default function OnboardingPage() {
         {/* Step 2: Workspace Creation */}
         <Card className="mt-5">
           <div className="flex items-center justify-between">
-            <h2 className="text-lg font-semibold text-[#173F32]">2. Create tenant workspace</h2>
+            <h2 className="text-lg font-semibold text-[#173F32]">2. Create workspace</h2>
             <Badge tone={workspaces.length > 0 ? 'success' : 'neutral'}>
               {workspaces.length > 0 ? 'Active' : 'Pending'}
             </Badge>

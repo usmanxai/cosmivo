@@ -11,7 +11,7 @@ from app.db.models import AuditLog
 def record_audit_log(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     actor_id: str | None,
     action: str,
     resource_type: str,
@@ -19,7 +19,7 @@ def record_audit_log(
     metadata: dict[str, Any] | None = None,
 ) -> AuditLog:
     entry = AuditLog(
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action=action,
         resource_type=resource_type,

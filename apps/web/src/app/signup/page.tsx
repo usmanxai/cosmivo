@@ -8,6 +8,7 @@ import { BrandLogo } from '@/components/BrandLogo';
 import { Button, Card, StatusFeedback } from '@/components/ui/primitives';
 import { ApiClientError, apiFetch } from '@/lib/api';
 import { useAuth, type AuthUser } from '@/lib/auth-context';
+import { getSupabaseClient, isSupabaseClientConfigured } from '@/lib/supabase';
 
 export default function SignupPage() {
   const router = useRouter();
@@ -16,17 +17,54 @@ export default function SignupPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
+  const [resending, setResending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+  const [awaitingConfirm, setAwaitingConfirm] = useState(false);
+  const supabaseEnabled = isSupabaseClientConfigured();
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
+    setInfo(null);
     if (password.length < 10) {
       setError('Password must be at least 10 characters.');
       return;
     }
     setLoading(true);
     try {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const redirectTo =
+          typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : undefined;
+        const { data, error: supaErr } = await supabase.auth.signUp({
+          email,
+          password,
+          options: {
+            data: { full_name: fullName },
+            emailRedirectTo: redirectTo,
+          },
+        });
+        if (supaErr) {
+          throw new Error(supaErr.message);
+        }
+        if (data.session?.access_token) {
+          const meRes = await apiFetch<{ user: AuthUser; workspaces: Workspace[] }>('/auth/me', {
+            token: data.session.access_token,
+          });
+          setSession(data.session.access_token, meRes.user, meRes.workspaces);
+          router.push('/onboarding');
+          return;
+        }
+        if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+          setInfo('An account with this email may already exist. Try signing in or check your inbox.');
+          return;
+        }
+        setAwaitingConfirm(true);
+        setInfo('Account created! Please check your email and click the confirmation link before signing in.');
+        return;
+      }
+
       const res = await apiFetch<{
         access_token: string;
         user: AuthUser;
@@ -36,7 +74,9 @@ export default function SignupPage() {
         method: 'POST',
         body: { full_name: fullName, email, password },
       });
-      setSession(res.access_token, res.user, res.workspaces);
+      if (res.access_token) {
+        setSession(res.access_token, res.user, res.workspaces);
+      }
       if (res.dev_verification_token && typeof window !== 'undefined') {
         window.sessionStorage.setItem('cosmivo.dev_verify_token', res.dev_verification_token);
       }
@@ -44,11 +84,36 @@ export default function SignupPage() {
     } catch (err) {
       if (err instanceof ApiClientError) {
         setError(err.message);
+      } else if (err instanceof Error) {
+        setError(err.message);
       } else {
         setError('Unable to reach Cosmivo API. Ensure the backend server is running.');
       }
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleResend() {
+    const supabase = getSupabaseClient();
+    if (!supabase || !email) return;
+    setResending(true);
+    setError(null);
+    try {
+      const { error: resendErr } = await supabase.auth.resend({
+        type: 'signup',
+        email,
+        options: {
+          emailRedirectTo:
+            typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : undefined,
+        },
+      });
+      if (resendErr) throw new Error(resendErr.message);
+      setInfo(`Verification email re-sent to ${email}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not resend verification email.');
+    } finally {
+      setResending(false);
     }
   }
 
@@ -61,11 +126,18 @@ export default function SignupPage() {
         <Card>
           <h1 className="text-xl font-semibold text-[#173F32]">Create your Cosmivo account</h1>
           <p className="mt-1 text-sm text-[#4E5E55]">
-            Start your controlled pilot workspace with browser voice testing.
+            Launch your AI calling workspace and test voice agents in your browser.
           </p>
 
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
             <StatusFeedback type="error" message={error} />
+            <StatusFeedback type="success" message={info} />
+            {!supabaseEnabled ? (
+              <StatusFeedback
+                type="info"
+                message="Supabase client keys (NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY) are not set yet in apps/web/.env.local."
+              />
+            ) : null}
 
             <div>
               <label htmlFor="full-name" className="block text-sm font-medium text-[#173F32]">
@@ -116,6 +188,20 @@ export default function SignupPage() {
               Create account
             </Button>
           </form>
+
+          {awaitingConfirm && supabaseEnabled ? (
+            <div className="mt-3 text-center">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                loading={resending}
+                onClick={handleResend}
+              >
+                Resend confirmation email
+              </Button>
+            </div>
+          ) : null}
 
           <p className="mt-5 text-center text-sm text-[#4E5E55]">
             Already have a Cosmivo workspace?{' '}

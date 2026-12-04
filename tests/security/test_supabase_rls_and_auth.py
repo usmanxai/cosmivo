@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings, get_settings
+from app.core.errors import CosmivoError
+from app.services.storage import sign_private_object_url, store_private_object
+from tests.conftest import (
+    TEST_SUPABASE_JWT_SECRET,
+    mint_supabase_jwt,
+    signup_and_create_workspace,
+)
+
+
+def test_supabase_auth_jwt_rejected_when_forged_expired_or_bad_audience(client: TestClient) -> None:
+    forged, _ = mint_supabase_jwt(email="attacker@evil.in", secret="wrong-secret-key-at-least-32-chars")
+    assert client.get("/v1/auth/me", headers={"Authorization": f"Bearer {forged}"}).status_code == 401
+
+    expired, _ = mint_supabase_jwt(email="expired@user.in", ttl_seconds=-10)
+    res_exp = client.get("/v1/auth/me", headers={"Authorization": f"Bearer {expired}"})
+    assert res_exp.status_code == 401
+    assert res_exp.json()["code"] == "TOKEN_EXPIRED"
+
+    wrong_aud, _ = mint_supabase_jwt(email="badaud@user.in", aud="anon")
+    assert client.get("/v1/auth/me", headers={"Authorization": f"Bearer {wrong_aud}"}).status_code == 401
+
+
+def test_production_config_requires_supabase_auth_and_forbids_dev_stub() -> None:
+    with pytest.raises(ValueError):
+        Settings(
+            cosmivo_env="production",
+            cosmivo_auth_mode="dev_stub",
+            cosmivo_jwt_secret="x" * 40,
+        )
+
+    with pytest.raises(ValueError):
+        Settings(
+            cosmivo_env="production",
+            cosmivo_auth_mode="supabase",
+            supabase_url="",
+            supabase_anon_key="",
+            cosmivo_jwt_secret="x" * 40,
+        )
+
+    valid_prod = Settings(
+        cosmivo_env="production",
+        cosmivo_auth_mode="supabase",
+        supabase_url="https://demo.supabase.co",
+        supabase_anon_key="anon-public-key",
+        cosmivo_jwt_secret="x" * 40,
+    )
+    assert valid_prod.cosmivo_auth_mode == "supabase"
+
+
+def test_cross_workspace_api_v1_agent_access_and_storage_denied(client: TestClient) -> None:
+    tok_a, ws_a, _ = signup_and_create_workspace(client, "ws_a@cosmivo.in", "Workspace A")
+    tok_b, ws_b, _ = signup_and_create_workspace(client, "ws_b@cosmivo.in", "Workspace B")
+
+    headers_a = {"Authorization": f"Bearer {tok_a}", "X-Workspace-Id": ws_a}
+    headers_b = {"Authorization": f"Bearer {tok_b}", "X-Workspace-Id": ws_b}
+
+    ag_b = client.post(
+        "/api/v1/agents",
+        json={
+            "name": "Workspace B Secret Agent",
+            "purpose": "Internal qualification",
+            "greeting": "Hello from B",
+            "objective": "Qualify",
+            "system_prompt": "Confidential B instructions.",
+            "locale": "en-IN",
+            "voice_id": "sarvam-meera-en",
+        },
+        headers=headers_b,
+    )
+    assert ag_b.status_code == 201
+    ws_b_agent_id = ag_b.json()["id"]
+
+    # Explicit Section 7 scenario: Workspace A requests /api/v1/agents/{workspace_b_agent_id}
+    denied = client.get(f"/api/v1/agents/{ws_b_agent_id}", headers=headers_a)
+    assert denied.status_code == 404
+
+    # Spoofing X-Workspace-Id header to Workspace B with Workspace A token is also denied
+    spoof_ws = client.get(
+        f"/api/v1/agents/{ws_b_agent_id}",
+        headers={"Authorization": f"Bearer {tok_a}", "X-Workspace-Id": ws_b},
+    )
+    assert spoof_ws.status_code == 404
+
+    # Private Storage workspace prefix enforcement
+    settings = get_settings()
+    bucket, obj_path = store_private_object(
+        settings=settings,
+        bucket="cosmivo-knowledge",
+        workspace_id=ws_b,
+        resource_id="src_123",
+        filename="secret.txt",
+        content=b"Workspace B private knowledge text",
+        content_type="text/plain",
+    )
+    with pytest.raises(CosmivoError) as exc:
+        sign_private_object_url(
+            settings=settings,
+            bucket=bucket,
+            workspace_id=ws_a,
+            object_path=obj_path,
+        )
+    assert exc.value.code == "STORAGE_TENANT_VIOLATION"
+
+
+def test_supabase_migrations_enforce_rls_and_exclude_passwords() -> None:
+    repo = Path(__file__).resolve().parents[2]
+    core_sql = (repo / "supabase/migrations/0001_init_cosmivo_core.sql").read_text(encoding="utf-8")
+    rls_sql = (repo / "supabase/migrations/0002_rls_and_security.sql").read_text(encoding="utf-8")
+    storage_sql = (repo / "supabase/migrations/0003_storage_and_realtime.sql").read_text(encoding="utf-8")
+
+    # Section 6: NO password storage in public tables
+    assert "password_hash" not in core_sql.lower()
+    assert "auth.users" in core_sql
+    assert "public.profiles" in core_sql
+    assert "public.workspace_members" in core_sql
+
+    # Section 7: Reusable RLS auth helper and RLS enabled across all tenant-owned tables
+    assert "auth.uid()" in rls_sql
+    assert "public.cosmivo_is_workspace_member" in rls_sql
+    for table in (
+        "profiles",
+        "workspaces",
+        "workspace_members",
+        "agents",
+        "agent_versions",
+        "knowledge_sources",
+        "knowledge_chunks",
+        "agent_knowledge_sources",
+        "contacts",
+        "contact_consents",
+        "suppression_entries",
+        "calls",
+        "call_events",
+        "call_messages",
+        "call_transcripts",
+        "call_outcomes",
+        "voice_sessions",
+        "lead_events",
+        "campaigns",
+        "campaign_contacts",
+        "imports",
+        "wallets",
+        "wallet_ledger",
+        "credit_reservations",
+        "usage_records",
+        "rate_snapshots",
+        "jobs",
+        "outbox_events",
+        "webhook_deliveries",
+        "audit_logs",
+    ):
+        assert f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;" in rls_sql
+
+    # Storage buckets private & workspace-prefixed
+    assert "cosmivo-recordings" in storage_sql
+    assert "supabase_realtime" in storage_sql
+    assert TEST_SUPABASE_JWT_SECRET != ""

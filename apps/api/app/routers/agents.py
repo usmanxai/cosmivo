@@ -9,10 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.core.deps import TenantContext, get_tenant_context, require_roles
+from app.core.deps import WorkspaceContext, get_workspace_context, require_roles
 from app.core.errors import CosmivoError
 from app.core.security import generate_media_token, rate_limiter
-from app.db.models import Agent, AgentVersion, Call, MediaSession
+from app.db.models import Agent, AgentVersion, Call, VoiceSession
 from app.db.session import get_db
 from app.services.agents import (
     AgentConfigModel,
@@ -62,10 +62,10 @@ class CreateTestSessionRequest(BaseModel):
 def list_agents(
     status: str | None = Query(default=None),
     limit: int = Query(default=25, ge=1, le=100),
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ) -> dict:
-    stmt = select(Agent).where(Agent.tenant_id == ctx.tenant_id)
+    stmt = select(Agent).where(Agent.workspace_id == ctx.workspace_id)
     if status:
         stmt = stmt.where(Agent.status == status)
     agents = db.scalars(stmt.order_by(Agent.created_at.desc()).limit(limit)).all()
@@ -76,20 +76,20 @@ def list_agents(
 @router.post("", status_code=201)
 def create_new_agent(
     body: AgentConfigModel,
-    ctx: TenantContext = Depends(require_roles("owner", "admin")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin")),
     db: Session = Depends(get_db),
 ) -> dict:
-    agent = create_agent(db, ctx.tenant_id, ctx.actor_id, body)
+    agent = create_agent(db, ctx.workspace_id, ctx.actor_id, body)
     return serialize_agent(db, agent)
 
 
 @router.get("/{agent_id}")
 def get_agent(
     agent_id: str,
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ) -> dict:
-    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.tenant_id == ctx.tenant_id))
+    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.workspace_id == ctx.workspace_id))
     if not agent:
         raise CosmivoError(404, "AGENT_NOT_FOUND", "AI Employee not found")
     return serialize_agent(db, agent)
@@ -99,21 +99,21 @@ def get_agent(
 def patch_agent(
     agent_id: str,
     body: PatchAgentRequest,
-    ctx: TenantContext = Depends(require_roles("owner", "admin")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin")),
     db: Session = Depends(get_db),
 ) -> dict:
     patch = body.model_dump(exclude_none=True)
-    agent = update_agent_draft(db, ctx.tenant_id, ctx.actor_id, agent_id, patch)
+    agent = update_agent_draft(db, ctx.workspace_id, ctx.actor_id, agent_id, patch)
     return serialize_agent(db, agent)
 
 
 @router.post("/{agent_id}/publish", status_code=201)
 def publish_agent_version(
     agent_id: str,
-    ctx: TenantContext = Depends(require_roles("owner", "admin")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin")),
     db: Session = Depends(get_db),
 ) -> dict:
-    version = publish_agent(db, ctx.tenant_id, ctx.actor_id, agent_id)
+    version = publish_agent(db, ctx.workspace_id, ctx.actor_id, agent_id)
     return serialize_version(version)
 
 
@@ -121,35 +121,35 @@ def publish_agent_version(
 def rollback_agent_version(
     agent_id: str,
     body: RollbackRequest,
-    ctx: TenantContext = Depends(require_roles("owner", "admin")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin")),
     db: Session = Depends(get_db),
 ) -> dict:
-    version = rollback_agent(db, ctx.tenant_id, ctx.actor_id, agent_id, body.version_id)
+    version = rollback_agent(db, ctx.workspace_id, ctx.actor_id, agent_id, body.version_id)
     return serialize_version(version)
 
 
 @router.post("/{agent_id}/archive")
 def archive_existing_agent(
     agent_id: str,
-    ctx: TenantContext = Depends(require_roles("owner", "admin")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin")),
     db: Session = Depends(get_db),
 ) -> dict:
-    agent = archive_agent(db, ctx.tenant_id, ctx.actor_id, agent_id)
+    agent = archive_agent(db, ctx.workspace_id, ctx.actor_id, agent_id)
     return serialize_agent(db, agent)
 
 
 @router.get("/{agent_id}/versions")
 def list_agent_versions(
     agent_id: str,
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ) -> dict:
-    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.tenant_id == ctx.tenant_id))
+    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.workspace_id == ctx.workspace_id))
     if not agent:
         raise CosmivoError(404, "AGENT_NOT_FOUND", "AI Employee not found")
     versions = db.scalars(
         select(AgentVersion)
-        .where(AgentVersion.agent_id == agent_id, AgentVersion.tenant_id == ctx.tenant_id)
+        .where(AgentVersion.agent_id == agent_id, AgentVersion.workspace_id == ctx.workspace_id)
         .order_by(AgentVersion.version.desc())
     ).all()
     items = [serialize_version(v) for v in versions]
@@ -160,13 +160,13 @@ def list_agent_versions(
 def create_browser_test_session(
     agent_id: str,
     body: CreateTestSessionRequest | None = None,
-    ctx: TenantContext = Depends(require_roles("owner", "admin", "operator")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin", "operator")),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict:
-    """Issue short-lived single-use browser media token (FR-04). Strictly isolated from PSTN."""
-    rate_limiter.check(f"test_session:{ctx.tenant_id}", limit=30, window_seconds=60)
-    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.tenant_id == ctx.tenant_id))
+    """Issue short-lived single-use browser voice session token (FR-04). Strictly isolated from PSTN."""
+    rate_limiter.check(f"test_session:{ctx.workspace_id}", limit=30, window_seconds=60)
+    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.workspace_id == ctx.workspace_id))
     if not agent:
         raise CosmivoError(404, "AGENT_NOT_FOUND", "AI Employee not found")
     if agent.status == "archived":
@@ -184,14 +184,14 @@ def create_browser_test_session(
         select(AgentVersion).where(
             AgentVersion.id == target_version_id,
             AgentVersion.agent_id == agent.id,
-            AgentVersion.tenant_id == ctx.tenant_id,
+            AgentVersion.workspace_id == ctx.workspace_id,
         )
     )
     if not version:
         raise CosmivoError(404, "AGENT_VERSION_NOT_FOUND", "Agent version not found")
 
     call = Call(
-        tenant_id=ctx.tenant_id,
+        workspace_id=ctx.workspace_id,
         contact_id=None,
         agent_version_id=version.id,
         campaign_id=None,
@@ -209,8 +209,8 @@ def create_browser_test_session(
 
     raw_token, token_hash = generate_media_token()
     expires_at = datetime.now(UTC) + timedelta(seconds=settings.cosmivo_media_token_ttl_seconds)
-    session = MediaSession(
-        tenant_id=ctx.tenant_id,
+    session = VoiceSession(
+        workspace_id=ctx.workspace_id,
         call_id=call.id,
         agent_version_id=version.id,
         session_type="browser_test",
@@ -221,10 +221,10 @@ def create_browser_test_session(
     db.flush()
     record_audit_log(
         db,
-        tenant_id=ctx.tenant_id,
+        workspace_id=ctx.workspace_id,
         actor_id=ctx.actor_id,
         action="agent.browser_test_session_created",
-        resource_type="media_session",
+        resource_type="voice_session",
         resource_id=session.id,
         metadata={"agent_id": agent.id, "agent_version_id": version.id, "call_id": call.id},
     )

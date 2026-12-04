@@ -1,18 +1,20 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from fastapi import Depends, Header, Request
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.errors import CosmivoError
 from app.core.logging import tenant_id_ctx
 from app.core.security import decode_access_token, rate_limiter, sha256_hex
-from app.db.models import ApiKey, Membership, Tenant, User
+from app.core.supabase import verify_supabase_access_token
+from app.db.models import ApiKey, Profile, Workspace, WorkspaceMember
 from app.db.session import get_db
 
 
@@ -27,12 +29,12 @@ class AuthContext:
 
 
 @dataclass(slots=True)
-class TenantContext:
-    tenant_id: str
-    tenant_name: str
-    tenant_status: str
-    tenant_timezone: str
-    tenant_settings: dict
+class WorkspaceContext:
+    workspace_id: str
+    workspace_name: str
+    workspace_status: str
+    workspace_timezone: str
+    workspace_settings: dict
     role: str
     actor_id: str
     auth_type: str
@@ -49,45 +51,138 @@ def _extract_bearer_token(authorization: str | None) -> str:
     return token
 
 
+def sync_profile(
+    db: Session,
+    *,
+    user_id: str,
+    email: str,
+    full_name: str,
+    email_verified: bool,
+    mfa_enabled: bool,
+    settings: Settings,
+) -> Profile:
+    """Ensure authenticated Supabase Auth user has a corresponding profile row (no password stored)."""
+    is_admin = email in settings.platform_admin_email_set
+    profile = db.get(Profile, user_id)
+    if profile is None:
+        # Handle SQLite/local test Postgres compatibility when auth.users FK exists in Postgres
+        if db.bind and db.bind.dialect.name == "postgresql":
+            db.execute(
+                text(
+                    """
+                    INSERT INTO auth.users (id, email, raw_user_meta_data, email_confirmed_at)
+                    VALUES (:id, :email, CAST(:meta AS jsonb), :confirmed_at)
+                    ON CONFLICT (id) DO NOTHING
+                    """
+                ),
+                {
+                    "id": user_id,
+                    "email": email,
+                    "meta": json.dumps({"full_name": full_name}),
+                    "confirmed_at": datetime.now(UTC) if email_verified else None,
+                },
+            )
+            profile = db.get(Profile, user_id)
+
+    if profile is None:
+        profile = Profile(
+            id=user_id,
+            email=email,
+            full_name=full_name,
+            email_verified=email_verified,
+            email_verified_at=datetime.now(UTC) if email_verified else None,
+            is_platform_admin=is_admin,
+            mfa_enabled=mfa_enabled or (is_admin and settings.cosmivo_env in {"development", "test"}),
+        )
+        db.add(profile)
+        db.commit()
+        db.refresh(profile)
+    else:
+        changed = False
+        if email and profile.email != email:
+            profile.email = email
+            changed = True
+        if full_name and not profile.full_name:
+            profile.full_name = full_name
+            changed = True
+        if email_verified and not profile.email_verified:
+            profile.email_verified = True
+            profile.email_verified_at = datetime.now(UTC)
+            changed = True
+        if is_admin and not profile.is_platform_admin:
+            profile.is_platform_admin = True
+            changed = True
+        if mfa_enabled and not profile.mfa_enabled:
+            profile.mfa_enabled = True
+            changed = True
+        if changed:
+            db.commit()
+            db.refresh(profile)
+
+    return profile
+
+
 def get_current_user(
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> AuthContext:
     token = _extract_bearer_token(authorization)
-    secret = (
-        settings.supabase_jwt_secret
-        if settings.cosmivo_auth_mode == "supabase" and settings.supabase_jwt_secret
-        else settings.cosmivo_jwt_secret
-    )
-    payload = decode_access_token(token, secret)
-    user_id = str(payload.get("sub") or "")
-    if not user_id:
-        raise CosmivoError(401, "INVALID_TOKEN", "Token subject is missing")
 
-    user = db.get(User, user_id)
-    if not user:
-        raise CosmivoError(401, "UNAUTHENTICATED", "User account no longer exists")
+    if settings.cosmivo_auth_mode == "supabase":
+        identity = verify_supabase_access_token(token, settings)
+        profile = sync_profile(
+            db,
+            user_id=identity.user_id,
+            email=identity.email,
+            full_name=identity.full_name,
+            email_verified=identity.email_verified,
+            mfa_enabled=identity.mfa_enabled,
+            settings=settings,
+        )
+    else:
+        if settings.cosmivo_env not in {"development", "test"}:
+            raise CosmivoError(500, "AUTH_MODE_INVALID", "dev_stub auth is forbidden outside development/test")
+        payload = decode_access_token(token, settings.cosmivo_jwt_secret)
+        user_id = str(payload.get("sub") or "").strip()
+        email = str(payload.get("email") or "").strip().lower()
+        if not user_id:
+            raise CosmivoError(401, "INVALID_TOKEN", "Token subject is missing")
+        existing_profile = db.get(Profile, user_id)
+        if existing_profile is None:
+            if not email:
+                raise CosmivoError(401, "UNAUTHENTICATED", "User profile no longer exists")
+            profile = sync_profile(
+                db,
+                user_id=user_id,
+                email=email,
+                full_name=str(payload.get("full_name") or ""),
+                email_verified=bool(payload.get("email_verified", False)),
+                mfa_enabled=bool(payload.get("mfa_enabled", False)),
+                settings=settings,
+            )
+        else:
+            profile = existing_profile
 
     return AuthContext(
-        user_id=user.id,
-        email=user.email,
-        full_name=user.full_name,
-        email_verified=user.email_verified,
-        is_platform_admin=user.is_platform_admin,
-        mfa_enabled=user.mfa_enabled,
+        user_id=profile.id,
+        email=profile.email,
+        full_name=profile.full_name,
+        email_verified=profile.email_verified,
+        is_platform_admin=profile.is_platform_admin,
+        mfa_enabled=profile.mfa_enabled,
     )
 
 
-def get_tenant_context(
+def get_workspace_context(
     request: Request,
     authorization: str | None = Header(default=None),
     x_workspace_id: str | None = Header(default=None, alias="X-Workspace-Id"),
     x_api_key: str | None = Header(default=None, alias="X-Api-Key"),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-) -> TenantContext:
-    """Resolve tenant exclusively from verified membership or scoped API key."""
+) -> WorkspaceContext:
+    """Resolve workspace strictly from verified workspace_members or scoped API key."""
     if x_api_key:
         key_hash = sha256_hex(x_api_key.strip())
         api_key = db.scalar(select(ApiKey).where(ApiKey.key_hash == key_hash))
@@ -99,17 +194,17 @@ def get_tenant_context(
                 exp = exp.replace(tzinfo=UTC)
             if datetime.now(UTC) >= exp:
                 raise CosmivoError(401, "API_KEY_EXPIRED", "API key has expired")
-        tenant = db.get(Tenant, api_key.tenant_id)
-        if not tenant:
+        workspace = db.get(Workspace, api_key.workspace_id)
+        if not workspace:
             raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Workspace not found")
         rate_limiter.check(f"key:{api_key.id}", limit=120, window_seconds=60)
-        tenant_id_ctx.set(tenant.id)
-        return TenantContext(
-            tenant_id=tenant.id,
-            tenant_name=tenant.name,
-            tenant_status=tenant.status,
-            tenant_timezone=tenant.timezone,
-            tenant_settings=tenant.settings or {},
+        tenant_id_ctx.set(workspace.id)
+        return WorkspaceContext(
+            workspace_id=workspace.id,
+            workspace_name=workspace.name,
+            workspace_status=workspace.status,
+            workspace_timezone=workspace.timezone,
+            workspace_settings=workspace.settings or {},
             role="admin",
             actor_id=api_key.id,
             auth_type="api_key",
@@ -119,32 +214,35 @@ def get_tenant_context(
 
     user = get_current_user(authorization=authorization, db=db, settings=settings)
 
-    query = select(Membership).where(
-        Membership.user_id == user.user_id,
-        Membership.status == "active",
+    query = select(WorkspaceMember).where(
+        WorkspaceMember.user_id == user.user_id,
+        WorkspaceMember.status == "active",
     )
     if x_workspace_id:
-        query = query.where(Membership.tenant_id == x_workspace_id.strip())
-    membership = db.scalar(query.order_by(Membership.created_at.asc()))
+        query = query.where(WorkspaceMember.workspace_id == x_workspace_id.strip())
+    membership = db.scalar(query.order_by(WorkspaceMember.created_at.asc()))
     if not membership:
         if x_workspace_id:
-            # Never leak whether another tenant exists
+            # Never leak whether another workspace exists
             raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Workspace not found or inaccessible")
         raise CosmivoError(403, "NO_ACTIVE_WORKSPACE", "Create or join a workspace first")
 
-    tenant = db.get(Tenant, membership.tenant_id)
-    if not tenant:
+    workspace = db.get(Workspace, membership.workspace_id)
+    if not workspace:
         raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Workspace not found")
 
+    if db.bind and db.bind.dialect.name == "postgresql":
+        db.execute(text("SELECT set_config('request.jwt.claim.sub', :sub, true)"), {"sub": user.user_id})
+
     client_host = request.client.host if request.client else "unknown"
-    rate_limiter.check(f"tenant:{tenant.id}:{client_host}", limit=240, window_seconds=60)
-    tenant_id_ctx.set(tenant.id)
-    return TenantContext(
-        tenant_id=tenant.id,
-        tenant_name=tenant.name,
-        tenant_status=tenant.status,
-        tenant_timezone=tenant.timezone,
-        tenant_settings=tenant.settings or {},
+    rate_limiter.check(f"workspace:{workspace.id}:{client_host}", limit=240, window_seconds=60)
+    tenant_id_ctx.set(workspace.id)
+    return WorkspaceContext(
+        workspace_id=workspace.id,
+        workspace_name=workspace.name,
+        workspace_status=workspace.status,
+        workspace_timezone=workspace.timezone,
+        workspace_settings=workspace.settings or {},
         role=membership.role,
         actor_id=user.user_id,
         auth_type="jwt",
@@ -153,38 +251,38 @@ def get_tenant_context(
     )
 
 
-def require_roles(*allowed_roles: str) -> Callable[[TenantContext], TenantContext]:
+def require_roles(*allowed_roles: str) -> Callable[[WorkspaceContext], WorkspaceContext]:
     allowed = set(allowed_roles)
 
-    def _dependency(ctx: TenantContext = Depends(get_tenant_context)) -> TenantContext:
+    def _dependency(ctx: WorkspaceContext = Depends(get_workspace_context)) -> WorkspaceContext:
         if ctx.auth_type == "api_key":
             return ctx
         if ctx.role not in allowed:
             raise CosmivoError(
                 403,
-                "FORBIDDEN_ROLE",
-                f"Role '{ctx.role}' is not permitted to perform this operation",
+                "INSUFFICIENT_ROLE",
+                f"Role '{ctx.role}' cannot perform this action",
             )
         return ctx
 
     return _dependency
 
 
-def require_api_scope(scope: str) -> Callable[[TenantContext], TenantContext]:
-    def _dependency(ctx: TenantContext = Depends(get_tenant_context)) -> TenantContext:
-        if ctx.auth_type == "api_key" and scope not in ctx.scopes and "*" not in ctx.scopes:
-            raise CosmivoError(403, "INSUFFICIENT_SCOPE", f"API key lacks required scope '{scope}'")
+def require_api_scope(required_scope: str) -> Callable[[WorkspaceContext], WorkspaceContext]:
+    def _dependency(ctx: WorkspaceContext = Depends(get_workspace_context)) -> WorkspaceContext:
+        if ctx.auth_type == "api_key" and required_scope not in ctx.scopes and "*" not in ctx.scopes:
+            raise CosmivoError(403, "INSUFFICIENT_API_SCOPE", f"API key lacks '{required_scope}' scope")
         return ctx
 
     return _dependency
 
 
 def require_platform_admin(
-    user: AuthContext = Depends(get_current_user),
+    current: AuthContext = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ) -> AuthContext:
-    if not user.is_platform_admin:
-        raise CosmivoError(403, "PLATFORM_ADMIN_REQUIRED", "Restricted to Cosmivo platform administrators")
-    if settings.cosmivo_env in {"staging", "production"} and not user.mfa_enabled:
+    if not current.is_platform_admin:
+        raise CosmivoError(403, "PLATFORM_ADMIN_REQUIRED", "Platform admin privileges required")
+    if settings.cosmivo_env in {"staging", "production"} and not current.mfa_enabled:
         raise CosmivoError(403, "MFA_REQUIRED", "Platform admin operations require MFA")
-    return user
+    return current

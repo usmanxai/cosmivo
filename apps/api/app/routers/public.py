@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import base64
+import logging
+import re
+from datetime import UTC, datetime
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
@@ -96,6 +100,18 @@ class PublicVoicePreviewRequest(BaseModel):
     scenario: Literal["lead_qualification", "appointment_confirmation"] = "lead_qualification"
 
 
+class PublicDemoRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=120)
+    work_email: str = Field(min_length=5, max_length=200)
+    company: str = Field(min_length=2, max_length=160)
+    phone: str = Field(min_length=7, max_length=32)
+    preferred_language: Literal["en-IN", "hi-IN", "te-IN"] = "en-IN"
+    use_case: str = Field(default="", max_length=1000)
+
+
+logger = logging.getLogger("cosmivo.public")
+
+
 @router.get("/voices")
 def list_public_voices(
     request: Request,
@@ -176,4 +192,46 @@ async def preview_agent_voice(
         "tts_mode": bundle.tts_mode,
         "fallback_audio_b64": base64.b64encode(bytes(audio_bytes)).decode("ascii"),
         "fallback_audio_codec": "wav_pcm16",
+    }
+
+
+@router.post("/demo-requests", status_code=201)
+def submit_demo_request(
+    body: PublicDemoRequest,
+    request: Request,
+) -> dict:
+    """Public unauthenticated demo booking submission with PII-redacted logging."""
+    host = request.client.host if request.client else "unknown"
+    rate_limiter.check(f"public_demo:{host}", limit=10, window_seconds=60)
+
+    email = body.work_email.strip().lower()
+    if "@" not in email or "." not in email.split("@", 1)[1]:
+        raise CosmivoError(
+            422,
+            "VALIDATION_ERROR",
+            "Provide a valid work email address",
+            [{"field": "work_email", "message": "Provide a valid work email address"}],
+        )
+
+    digits = re.sub(r"\D", "", body.phone)
+    if len(digits) < 7 or len(digits) > 15:
+        raise CosmivoError(
+            422,
+            "VALIDATION_ERROR",
+            "Provide a valid phone number",
+            [{"field": "phone", "message": "Provide a valid 7 to 15 digit phone number"}],
+        )
+
+    req_id = f"demo_{uuid4().hex[:12]}"
+    logger.info(
+        "Demo request %s submitted for company=%s language=%s",
+        req_id,
+        body.company.strip(),
+        body.preferred_language,
+    )
+    return {
+        "request_id": req_id,
+        "status": "received",
+        "preferred_language": body.preferred_language,
+        "submitted_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
     }

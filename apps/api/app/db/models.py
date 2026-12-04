@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -19,6 +20,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.types import TypeDecorator, UserDefinedType
 
 from app.db.session import Base
 
@@ -31,51 +33,105 @@ def new_uuid() -> str:
     return str(uuid4())
 
 
-class User(Base):
-    __tablename__ = "users"
+class _PgVectorType(UserDefinedType):
+    cache_ok = True
+
+    def __init__(self, dim: int = 384) -> None:
+        self.dim = dim
+
+    def get_col_spec(self, **_: Any) -> str:
+        return f"vector({self.dim})"
+
+
+class VectorOrJson(TypeDecorator):
+    """Stores pgvector(384) on PostgreSQL/Supabase and JSON float arrays on SQLite."""
+
+    impl = JSON
+    cache_ok = True
+
+    def __init__(self, dim: int = 384) -> None:
+        super().__init__()
+        self.dim = dim
+
+    def load_dialect_impl(self, dialect: Any) -> Any:
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(_PgVectorType(self.dim))
+        return dialect.type_descriptor(JSON())
+
+    def process_bind_param(self, value: list[float] | None, dialect: Any) -> Any:
+        vals = list(value or [])
+        if dialect.name == "postgresql":
+            return "[" + ",".join(f"{float(v):.6f}" for v in vals) + "]"
+        return vals
+
+    def process_result_value(self, value: Any, dialect: Any) -> list[float]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw = value.strip()
+            if raw.startswith("[") and raw.endswith("]"):
+                try:
+                    return [float(x) for x in json.loads(raw)]
+                except Exception:
+                    return []
+        if isinstance(value, list):
+            return [float(x) for x in value]
+        return []
+
+
+# =============================================================================
+# 1. IDENTITY (Supabase auth.users -> profiles -> workspace_members -> workspaces)
+# =============================================================================
+
+
+class Profile(Base):
+    """Application user profile synced from Supabase Auth (no passwords stored here)."""
+
+    __tablename__ = "profiles"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False)
-    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     full_name: Mapped[str] = mapped_column(String(200), nullable=False, default="")
     email_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    email_verification_token_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     is_platform_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    avatar_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
     )
 
 
-class Tenant(Base):
-    __tablename__ = "tenants"
+class Workspace(Base):
+    __tablename__ = "workspaces"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
     timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="Asia/Kolkata")
     settings: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
     )
 
 
-class Membership(Base):
-    __tablename__ = "memberships"
+class WorkspaceMember(Base):
+    __tablename__ = "workspace_members"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "user_id", name="uq_memberships_tenant_user"),
-        UniqueConstraint("tenant_id", "id", name="uq_memberships_tenant_id"),
+        UniqueConstraint("workspace_id", "user_id", name="uq_workspace_members_ws_user"),
+        UniqueConstraint("workspace_id", "id", name="uq_workspace_members_ws_id"),
+        Index("idx_workspace_members_user", "user_id", "status"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     user_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+        String(36), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False
     )
     role: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
@@ -83,6 +139,11 @@ class Membership(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
     )
+
+
+# =============================================================================
+# 2. AI EMPLOYEES & KNOWLEDGE
+# =============================================================================
 
 
 class Voice(Base):
@@ -104,11 +165,11 @@ class Voice(Base):
 
 class Agent(Base):
     __tablename__ = "agents"
-    __table_args__ = (UniqueConstraint("tenant_id", "id", name="uq_agents_tenant_id"),)
+    __table_args__ = (UniqueConstraint("workspace_id", "id", name="uq_agents_ws_id"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
@@ -123,14 +184,14 @@ class Agent(Base):
 class AgentVersion(Base):
     __tablename__ = "agent_versions"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "id", name="uq_agent_versions_tenant_id"),
+        UniqueConstraint("workspace_id", "id", name="uq_agent_versions_ws_id"),
         UniqueConstraint("agent_id", "version", name="uq_agent_versions_agent_version"),
-        ForeignKeyConstraint(["tenant_id", "agent_id"], ["agents.tenant_id", "agents.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(["workspace_id", "agent_id"], ["agents.workspace_id", "agents.id"], ondelete="CASCADE"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     agent_id: Mapped[str] = mapped_column(String(36), nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -141,18 +202,18 @@ class AgentVersion(Base):
 
 class KnowledgeSource(Base):
     __tablename__ = "knowledge_sources"
-    __table_args__ = (
-        UniqueConstraint("tenant_id", "id", name="uq_knowledge_sources_tenant_id"),
-    )
+    __table_args__ = (UniqueConstraint("workspace_id", "id", name="uq_knowledge_sources_ws_id"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     agent_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     title: Mapped[str] = mapped_column(String(240), nullable=False)
     type: Mapped[str] = mapped_column(String(32), nullable=False, default="text")
-    content_ref: Mapped[str] = mapped_column(Text, nullable=False)
+    content_ref: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    storage_bucket: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    storage_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="ready")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -160,39 +221,66 @@ class KnowledgeSource(Base):
     )
 
 
-class KnowledgeChunk(Base):
-    __tablename__ = "knowledge_chunks"
+class AgentKnowledgeSource(Base):
+    __tablename__ = "agent_knowledge_sources"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "id", name="uq_knowledge_chunks_tenant_id"),
+        UniqueConstraint("agent_id", "source_id", name="uq_agent_knowledge_link"),
+        UniqueConstraint("workspace_id", "id", name="uq_agent_knowledge_ws_id"),
+        ForeignKeyConstraint(["workspace_id", "agent_id"], ["agents.workspace_id", "agents.id"], ondelete="CASCADE"),
         ForeignKeyConstraint(
-            ["tenant_id", "source_id"],
-            ["knowledge_sources.tenant_id", "knowledge_sources.id"],
+            ["workspace_id", "source_id"],
+            ["knowledge_sources.workspace_id", "knowledge_sources.id"],
             ondelete="CASCADE",
         ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    agent_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class KnowledgeChunk(Base):
+    __tablename__ = "knowledge_chunks"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "id", name="uq_knowledge_chunks_ws_id"),
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id"],
+            ["knowledge_sources.workspace_id", "knowledge_sources.id"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     source_id: Mapped[str] = mapped_column(String(36), nullable=False)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    embedding: Mapped[list[float]] = mapped_column(JSON, nullable=False, default=list)
+    embedding: Mapped[list[float]] = mapped_column(VectorOrJson(384), nullable=False, default=list)
     meta_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+# =============================================================================
+# 3. CONTACTS, CONSENT & SUPPRESSION
+# =============================================================================
 
 
 class Contact(Base):
     __tablename__ = "contacts"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "id", name="uq_contacts_tenant_id"),
-        UniqueConstraint("tenant_id", "phone_e164", name="uq_contacts_tenant_phone"),
+        UniqueConstraint("workspace_id", "id", name="uq_contacts_ws_id"),
+        UniqueConstraint("workspace_id", "phone_e164", name="uq_contacts_ws_phone"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     phone_e164: Mapped[str] = mapped_column(String(32), nullable=False)
     name: Mapped[str] = mapped_column(String(200), nullable=False, default="")
@@ -204,17 +292,19 @@ class Contact(Base):
     )
 
 
-class Consent(Base):
-    __tablename__ = "consents"
+class ContactConsent(Base):
+    __tablename__ = "contact_consents"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "id", name="uq_consents_tenant_id"),
-        Index("idx_consents_contact_purpose", "contact_id", "purpose"),
-        ForeignKeyConstraint(["tenant_id", "contact_id"], ["contacts.tenant_id", "contacts.id"], ondelete="CASCADE"),
+        UniqueConstraint("workspace_id", "id", name="uq_contact_consents_ws_id"),
+        Index("idx_contact_consents_contact_purpose", "contact_id", "purpose"),
+        ForeignKeyConstraint(
+            ["workspace_id", "contact_id"], ["contacts.workspace_id", "contacts.id"], ondelete="CASCADE"
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     contact_id: Mapped[str] = mapped_column(String(36), nullable=False)
     purpose: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -225,16 +315,16 @@ class Consent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
-class Suppression(Base):
-    __tablename__ = "suppressions"
+class SuppressionEntry(Base):
+    __tablename__ = "suppression_entries"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "id", name="uq_suppressions_tenant_id"),
-        UniqueConstraint("tenant_id", "phone_e164", "scope", name="uq_suppressions_tenant_phone_scope"),
+        UniqueConstraint("workspace_id", "id", name="uq_suppressions_ws_id"),
+        UniqueConstraint("workspace_id", "phone_e164", "scope", name="uq_suppressions_ws_phone_scope"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     phone_e164: Mapped[str] = mapped_column(String(32), nullable=False)
     scope: Mapped[str] = mapped_column(String(32), nullable=False, default="all_outbound")
@@ -246,13 +336,18 @@ class Suppression(Base):
     )
 
 
+# =============================================================================
+# 4. CHANNELS, CAMPAIGNS, IMPORTS & CALLING
+# =============================================================================
+
+
 class PhoneNumber(Base):
     __tablename__ = "phone_numbers"
-    __table_args__ = (UniqueConstraint("tenant_id", "id", name="uq_phone_numbers_tenant_id"),)
+    __table_args__ = (UniqueConstraint("workspace_id", "id", name="uq_phone_numbers_ws_id"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
     provider_number_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -265,17 +360,35 @@ class PhoneNumber(Base):
     )
 
 
+class RateSnapshot(Base):
+    __tablename__ = "rate_snapshots"
+    __table_args__ = (UniqueConstraint("workspace_id", "id", name="uq_rate_snapshots_ws_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="INR")
+    rate_paise_per_minute: Mapped[int] = mapped_column(Integer, nullable=False)
+    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    meta_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class Campaign(Base):
     __tablename__ = "campaigns"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "id", name="uq_campaigns_tenant_id"),
-        Index("idx_campaigns_tenant_status_created", "tenant_id", "status", "created_at"),
-        ForeignKeyConstraint(["tenant_id", "agent_version_id"], ["agent_versions.tenant_id", "agent_versions.id"]),
+        UniqueConstraint("workspace_id", "id", name="uq_campaigns_ws_id"),
+        Index("idx_campaigns_ws_status_created", "workspace_id", "status", "created_at"),
+        ForeignKeyConstraint(
+            ["workspace_id", "agent_version_id"], ["agent_versions.workspace_id", "agent_versions.id"]
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     agent_version_id: Mapped[str] = mapped_column(String(36), nullable=False)
@@ -295,19 +408,19 @@ class Campaign(Base):
 class CampaignContact(Base):
     __tablename__ = "campaign_contacts"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "id", name="uq_campaign_contacts_tenant_id"),
+        UniqueConstraint("workspace_id", "id", name="uq_campaign_contacts_ws_id"),
         UniqueConstraint("campaign_id", "contact_id", name="uq_campaign_contact"),
         ForeignKeyConstraint(
-            ["tenant_id", "campaign_id"], ["campaigns.tenant_id", "campaigns.id"], ondelete="CASCADE"
+            ["workspace_id", "campaign_id"], ["campaigns.workspace_id", "campaigns.id"], ondelete="CASCADE"
         ),
         ForeignKeyConstraint(
-            ["tenant_id", "contact_id"], ["contacts.tenant_id", "contacts.id"], ondelete="CASCADE"
+            ["workspace_id", "contact_id"], ["contacts.workspace_id", "contacts.id"], ondelete="CASCADE"
         ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     campaign_id: Mapped[str] = mapped_column(String(36), nullable=False)
     contact_id: Mapped[str] = mapped_column(String(36), nullable=False)
@@ -320,18 +433,46 @@ class CampaignContact(Base):
     )
 
 
+class ImportBatch(Base):
+    __tablename__ = "imports"
+    __table_args__ = (UniqueConstraint("workspace_id", "id", name="uq_imports_ws_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    campaign_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    storage_bucket: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    storage_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    total_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    valid_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    invalid_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    eligible_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    suppressed_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    no_consent_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="completed")
+    error_summary: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
 class Call(Base):
     __tablename__ = "calls"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "id", name="uq_calls_tenant_id"),
+        UniqueConstraint("workspace_id", "id", name="uq_calls_ws_id"),
         CheckConstraint("billable_seconds >= 0", name="ck_calls_nonneg_seconds"),
-        Index("idx_calls_tenant_status_created", "tenant_id", "status", "created_at"),
-        ForeignKeyConstraint(["tenant_id", "agent_version_id"], ["agent_versions.tenant_id", "agent_versions.id"]),
+        Index("idx_calls_ws_status_created", "workspace_id", "status", "created_at"),
+        ForeignKeyConstraint(
+            ["workspace_id", "agent_version_id"], ["agent_versions.workspace_id", "agent_versions.id"]
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     contact_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     agent_version_id: Mapped[str] = mapped_column(String(36), nullable=False)
@@ -344,6 +485,7 @@ class Call(Base):
     connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     billable_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rate_snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     rate_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     provider_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
@@ -357,12 +499,12 @@ class CallEvent(Base):
     __table_args__ = (
         UniqueConstraint("provider", "provider_event_id", name="uq_call_events_provider_event"),
         Index("idx_call_events_call_occurred", "call_id", "occurred_at"),
-        ForeignKeyConstraint(["tenant_id", "call_id"], ["calls.tenant_id", "calls.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(["workspace_id", "call_id"], ["calls.workspace_id", "calls.id"], ondelete="CASCADE"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     call_id: Mapped[str] = mapped_column(String(36), nullable=False)
     provider_event_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -373,16 +515,35 @@ class CallEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
-class TranscriptSegment(Base):
-    __tablename__ = "transcript_segments"
+class CallMessage(Base):
+    __tablename__ = "call_messages"
     __table_args__ = (
-        UniqueConstraint("call_id", "seq", name="uq_transcript_call_seq"),
-        ForeignKeyConstraint(["tenant_id", "call_id"], ["calls.tenant_id", "calls.id"], ondelete="CASCADE"),
+        UniqueConstraint("call_id", "seq", name="uq_call_messages_call_seq"),
+        ForeignKeyConstraint(["workspace_id", "call_id"], ["calls.workspace_id", "calls.id"], ondelete="CASCADE"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    call_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    meta_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class CallTranscript(Base):
+    __tablename__ = "call_transcripts"
+    __table_args__ = (
+        UniqueConstraint("call_id", "seq", name="uq_call_transcripts_call_seq"),
+        ForeignKeyConstraint(["workspace_id", "call_id"], ["calls.workspace_id", "calls.id"], ondelete="CASCADE"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     call_id: Mapped[str] = mapped_column(String(36), nullable=False)
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -394,17 +555,18 @@ class TranscriptSegment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
-class CallArtifact(Base):
-    __tablename__ = "call_artifacts"
+class CallOutcome(Base):
+    __tablename__ = "call_outcomes"
     __table_args__ = (
-        ForeignKeyConstraint(["tenant_id", "call_id"], ["calls.tenant_id", "calls.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(["workspace_id", "call_id"], ["calls.workspace_id", "calls.id"], ondelete="CASCADE"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     call_id: Mapped[str] = mapped_column(String(36), unique=True, nullable=False)
+    recording_bucket: Mapped[str | None] = mapped_column(String(128), nullable=True)
     recording_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     disposition: Mapped[str] = mapped_column(String(64), nullable=False, default="unresolved")
@@ -420,16 +582,19 @@ class CallArtifact(Base):
     )
 
 
-class MediaSession(Base):
-    __tablename__ = "media_sessions"
+class VoiceSession(Base):
+    __tablename__ = "voice_sessions"
     __table_args__ = (
-        ForeignKeyConstraint(["tenant_id", "call_id"], ["calls.tenant_id", "calls.id"], ondelete="CASCADE"),
-        ForeignKeyConstraint(["tenant_id", "agent_version_id"], ["agent_versions.tenant_id", "agent_versions.id"]),
+        UniqueConstraint("workspace_id", "id", name="uq_voice_sessions_ws_id"),
+        ForeignKeyConstraint(["workspace_id", "call_id"], ["calls.workspace_id", "calls.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(
+            ["workspace_id", "agent_version_id"], ["agent_versions.workspace_id", "agent_versions.id"]
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     call_id: Mapped[str] = mapped_column(String(36), nullable=False)
     agent_version_id: Mapped[str] = mapped_column(String(36), nullable=False)
@@ -440,18 +605,54 @@ class MediaSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+# =============================================================================
+# 5. INSTANT LEADS
+# =============================================================================
+
+
+class LeadEvent(Base):
+    __tablename__ = "lead_events"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "id", name="uq_lead_events_ws_id"),
+        UniqueConstraint("workspace_id", "external_event_id", name="uq_lead_events_ws_ext"),
+        Index("idx_lead_events_ws_created", "workspace_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    external_event_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    contact_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    call_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    consent_reference: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+# =============================================================================
+# 6. BILLING, WALLETS, LEDGER & USAGE
+# =============================================================================
+
+
 class Wallet(Base):
     __tablename__ = "wallets"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "currency", name="uq_wallets_tenant_currency"),
-        UniqueConstraint("tenant_id", "id", name="uq_wallets_tenant_id"),
+        UniqueConstraint("workspace_id", "currency", name="uq_wallets_ws_currency"),
+        UniqueConstraint("workspace_id", "id", name="uq_wallets_ws_id"),
         CheckConstraint("available_paise >= 0", name="ck_wallets_nonneg_available"),
         CheckConstraint("reserved_paise >= 0", name="ck_wallets_nonneg_reserved"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="INR")
     available_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -462,18 +663,18 @@ class Wallet(Base):
     )
 
 
-class LedgerEntry(Base):
-    __tablename__ = "ledger_entries"
+class WalletLedger(Base):
+    __tablename__ = "wallet_ledger"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "idempotency_key", name="uq_ledger_tenant_idem"),
-        CheckConstraint("amount_paise >= 0", name="ck_ledger_nonneg_amount"),
-        Index("idx_ledger_wallet_created", "wallet_id", "created_at"),
-        ForeignKeyConstraint(["tenant_id", "wallet_id"], ["wallets.tenant_id", "wallets.id"]),
+        UniqueConstraint("workspace_id", "idempotency_key", name="uq_wallet_ledger_ws_idem"),
+        CheckConstraint("amount_paise >= 0", name="ck_wallet_ledger_nonneg_amount"),
+        Index("idx_wallet_ledger_wallet_created", "wallet_id", "created_at"),
+        ForeignKeyConstraint(["workspace_id", "wallet_id"], ["wallets.workspace_id", "wallets.id"]),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     wallet_id: Mapped[str] = mapped_column(String(36), nullable=False)
     call_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
@@ -484,12 +685,60 @@ class LedgerEntry(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class CreditReservation(Base):
+    __tablename__ = "credit_reservations"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "id", name="uq_credit_res_ws_id"),
+        ForeignKeyConstraint(["workspace_id", "wallet_id"], ["wallets.workspace_id", "wallets.id"]),
+        ForeignKeyConstraint(["workspace_id", "call_id"], ["calls.workspace_id", "calls.id"], ondelete="CASCADE"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    wallet_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    call_id: Mapped[str] = mapped_column(String(36), unique=True, nullable=False)
+    reserved_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    settled_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    released_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="reserved")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class UsageRecord(Base):
+    __tablename__ = "usage_records"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "id", name="uq_usage_records_ws_id"),
+        Index("idx_usage_records_ws_settled", "workspace_id", "settled_at"),
+        ForeignKeyConstraint(["workspace_id", "wallet_id"], ["wallets.workspace_id", "wallets.id"]),
+        ForeignKeyConstraint(["workspace_id", "call_id"], ["calls.workspace_id", "calls.id"], ondelete="CASCADE"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    call_id: Mapped[str] = mapped_column(String(36), unique=True, nullable=False)
+    wallet_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    rate_snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    billable_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    rate_paise_per_minute: Mapped[int] = mapped_column(Integer, nullable=False)
+    amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="INR")
+    settled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class Payment(Base):
     __tablename__ = "payments"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     provider_order_id: Mapped[str] = mapped_column(String(128), nullable=False)
     provider_payment_id: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True)
@@ -501,16 +750,21 @@ class Payment(Base):
     )
 
 
+# =============================================================================
+# 7. INFRASTRUCTURE: JOBS, OUTBOX, WEBHOOKS, API KEYS, AUDIT, IDEMPOTENCY
+# =============================================================================
+
+
 class Job(Base):
     __tablename__ = "jobs"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "dedupe_key", name="uq_jobs_tenant_dedupe"),
+        UniqueConstraint("workspace_id", "dedupe_key", name="uq_jobs_ws_dedupe"),
         Index("idx_jobs_status_run_at", "status", "run_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     kind: Mapped[str] = mapped_column(String(64), nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
@@ -526,13 +780,34 @@ class Job(Base):
     )
 
 
-class Integration(Base):
-    __tablename__ = "integrations"
-    __table_args__ = (UniqueConstraint("tenant_id", "id", name="uq_integrations_tenant_id"),)
+class OutboxEvent(Base):
+    __tablename__ = "outbox_events"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "id", name="uq_outbox_events_ws_id"),
+        Index("idx_outbox_status_available", "status", "available_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    topic: Mapped[str] = mapped_column(String(120), nullable=False)
+    aggregate_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    aggregate_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class Integration(Base):
+    __tablename__ = "integrations"
+    __table_args__ = (UniqueConstraint("workspace_id", "id", name="uq_integrations_ws_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     kind: Mapped[str] = mapped_column(String(64), nullable=False)
     secret_ref: Mapped[str] = mapped_column(String(200), nullable=False, default="")
@@ -548,20 +823,23 @@ class WebhookDelivery(Base):
     __tablename__ = "webhook_deliveries"
     __table_args__ = (
         ForeignKeyConstraint(
-            ["tenant_id", "integration_id"],
-            ["integrations.tenant_id", "integrations.id"],
+            ["workspace_id", "integration_id"],
+            ["integrations.workspace_id", "integrations.id"],
             ondelete="CASCADE",
         ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     event_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    outbox_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     integration_id: Mapped[str] = mapped_column(String(36), nullable=False)
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -573,8 +851,8 @@ class ApiKey(Base):
     __tablename__ = "api_keys"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     name: Mapped[str] = mapped_column(String(120), nullable=False, default="Integration Key")
     key_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
@@ -589,8 +867,8 @@ class AuditLog(Base):
     __tablename__ = "audit_logs"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     actor_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     action: Mapped[str] = mapped_column(String(120), nullable=False)
@@ -602,11 +880,11 @@ class AuditLog(Base):
 
 class IdempotencyRecord(Base):
     __tablename__ = "idempotency_records"
-    __table_args__ = (UniqueConstraint("tenant_id", "route", "key", name="uq_idempotency_tenant_route_key"),)
+    __table_args__ = (UniqueConstraint("workspace_id", "route", "key", name="uq_idempotency_ws_route_key"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     key: Mapped[str] = mapped_column(String(200), nullable=False)
     route: Mapped[str] = mapped_column(String(128), nullable=False)

@@ -16,6 +16,7 @@
     "plugins": [{ "name": "next" }],
     "paths": {
       "@/*": ["./src/*"],
+      "@cosmivo/database": ["../../packages/database/index.ts"],
       "@cosmivo/types": ["../../packages/types/index.ts"],
       "@cosmivo/ui": ["../../packages/ui/tokens.ts"]
     }

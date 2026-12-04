@@ -1,4 +1,4 @@
-export type TenantStatus = 'active' | 'suspended' | 'pending_verification';
+export type WorkspaceStatus = 'active' | 'suspended' | 'pending_verification';
 
 export type WorkspaceRole = 'owner' | 'admin' | 'operator' | 'analyst';
 
@@ -80,7 +80,7 @@ export interface AgentConfigContract {
 export interface Workspace {
   id: string;
   name: string;
-  status: TenantStatus;
+  status: WorkspaceStatus;
   timezone: string;
   settings: {
     business_verified: boolean;
@@ -109,6 +109,7 @@ export interface VoicePreset {
 
 export interface AgentVersion {
   id: string;
+  workspace_id?: string;
   agent_id: string;
   version: number;
   config: AgentConfigContract;
@@ -118,7 +119,7 @@ export interface AgentVersion {
 
 export interface Agent {
   id: string;
-  tenant_id: string;
+  workspace_id: string;
   name: string;
   status: AgentStatus;
   published_version_id: string | null;
@@ -130,11 +131,13 @@ export interface Agent {
 
 export interface KnowledgeSource {
   id: string;
-  tenant_id: string;
+  workspace_id: string;
   agent_id: string | null;
   title: string;
-  type: 'text';
+  type: 'text' | 'document' | 'url';
   content: string;
+  storage_bucket?: string | null;
+  storage_path?: string | null;
   status: 'ready' | 'processing' | 'failed';
   chunk_count: number;
   created_at: string;
@@ -143,15 +146,17 @@ export interface KnowledgeSource {
 
 export interface Wallet {
   id: string;
-  tenant_id: string;
+  workspace_id: string;
   currency: 'INR';
   available_paise: number;
   reserved_paise: number;
+  rate_paise_per_minute?: number;
   updated_at: string;
 }
 
 export interface LedgerEntry {
   id: string;
+  workspace_id?: string;
   wallet_id: string;
   call_id: string | null;
   type: 'credit_grant' | 'reserve' | 'settle' | 'release' | 'adjustment';

@@ -15,6 +15,7 @@ import {
 } from '@/components/ui/primitives';
 import { ApiClientError, apiFetch, formatPaiseToInr } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
+import { subscribeWorkspaceTableRealtime } from '@/lib/supabase';
 
 interface OverviewResponse {
   period_days: number;
@@ -101,6 +102,18 @@ export default function DashboardPage() {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    if (!activeWorkspace?.id) return;
+    return subscribeWorkspaceTableRealtime({
+      channelName: `ws-calls-${activeWorkspace.id}`,
+      table: 'calls',
+      filter: `workspace_id=eq.${activeWorkspace.id}`,
+      onChange: () => {
+        void loadData();
+      },
+    });
+  }, [activeWorkspace?.id, loadData]);
 
   return (
     <AppShell>

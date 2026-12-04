@@ -7,7 +7,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import CosmivoError
-from app.db.models import Call, CallArtifact, CallEvent, CampaignContact, Job, TranscriptSegment
+from app.db.models import (
+    Call,
+    CallEvent,
+    CallOutcome,
+    CallTranscript,
+    CampaignContact,
+    Job,
+    OutboxEvent,
+)
 from app.services.billing import calculate_call_charge_paise, settle_call_funds
 from engine.adapters.base import NormalizedCallEvent
 from engine.pipeline.extraction import extract_and_summarize_call
@@ -69,7 +77,6 @@ def transition_call_status(
                 end_dt = now if now.tzinfo else now.replace(tzinfo=UTC)
                 call.billable_seconds = max(0, int((end_dt - conn_dt).total_seconds()))
         else:
-            # PRD Section 17: no customer usage charge for unconnected calls
             call.billable_seconds = 0
     return True
 
@@ -96,7 +103,7 @@ def reconcile_provider_event(
 
     db.add(
         CallEvent(
-            tenant_id=call.tenant_id,
+            workspace_id=call.workspace_id,
             call_id=call.id,
             provider_event_id=event.provider_event_id,
             provider=event.provider,
@@ -126,18 +133,20 @@ def reconcile_provider_event(
         if reserved > 0:
             settle_call_funds(
                 db,
-                tenant_id=call.tenant_id,
+                workspace_id=call.workspace_id,
                 call_id=call.id,
                 reserved_paise=reserved,
                 actual_charge_paise=charge,
                 idempotency_key=f"settle:{call.id}",
+                billable_seconds=call.billable_seconds,
+                rate_paise_per_minute=rate_per_min,
+                rate_snapshot_id=call.rate_snapshot_id,
             )
 
-        # Update campaign contact state if part of a campaign
         if call.campaign_id and call.contact_id:
             cc = db.scalar(
                 select(CampaignContact).where(
-                    CampaignContact.tenant_id == call.tenant_id,
+                    CampaignContact.workspace_id == call.workspace_id,
                     CampaignContact.campaign_id == call.campaign_id,
                     CampaignContact.contact_id == call.contact_id,
                 )
@@ -147,18 +156,34 @@ def reconcile_provider_event(
                 if call.failure_reason:
                     cc.last_error = call.failure_reason
 
-        # Enqueue post-processing job (idempotent)
         dedupe = f"postprocess:{call.id}"
-        if not db.scalar(select(Job).where(Job.tenant_id == call.tenant_id, Job.dedupe_key == dedupe)):
+        if not db.scalar(select(Job).where(Job.workspace_id == call.workspace_id, Job.dedupe_key == dedupe)):
             db.add(
                 Job(
-                    tenant_id=call.tenant_id,
+                    workspace_id=call.workspace_id,
                     kind="postprocess_call",
                     payload={"call_id": call.id},
                     status="queued",
                     dedupe_key=dedupe,
                 )
             )
+
+        db.add(
+            OutboxEvent(
+                workspace_id=call.workspace_id,
+                topic="call.completed" if call.status == "completed" else "call.failed",
+                aggregate_type="call",
+                aggregate_id=call.id,
+                payload={
+                    "call_id": call.id,
+                    "workspace_id": call.workspace_id,
+                    "status": call.status,
+                    "billable_seconds": call.billable_seconds,
+                    "charge_paise": charge,
+                },
+                status="pending",
+            )
+        )
 
         if agent_config is not None:
             run_postprocess_for_call(db, call=call, agent_config=agent_config)
@@ -174,11 +199,11 @@ def run_postprocess_for_call(
     agent_config: dict[str, Any],
     latency_metrics: dict[str, Any] | None = None,
     explicit_opt_out: bool = False,
-) -> CallArtifact:
+) -> CallOutcome:
     segments = db.scalars(
-        select(TranscriptSegment)
-        .where(TranscriptSegment.call_id == call.id, TranscriptSegment.tenant_id == call.tenant_id)
-        .order_by(TranscriptSegment.seq.asc())
+        select(CallTranscript)
+        .where(CallTranscript.call_id == call.id, CallTranscript.workspace_id == call.workspace_id)
+        .order_by(CallTranscript.seq.asc())
     ).all()
     seg_dicts = [
         {"speaker": s.speaker, "text": s.text, "is_partial": s.is_partial} for s in segments
@@ -189,24 +214,25 @@ def run_postprocess_for_call(
         call_status=call.status,
         explicit_opt_out=explicit_opt_out,
     )
-    artifact = db.scalar(
-        select(CallArtifact).where(CallArtifact.call_id == call.id, CallArtifact.tenant_id == call.tenant_id)
+    outcome = db.scalar(
+        select(CallOutcome).where(CallOutcome.call_id == call.id, CallOutcome.workspace_id == call.workspace_id)
     )
     proc_status = "review_required" if result.review_required else "completed"
-    if artifact:
-        artifact.summary = result.summary
-        artifact.disposition = result.disposition
-        artifact.extraction = result.extraction
-        artifact.extraction_valid = result.valid
-        artifact.review_required = result.review_required
-        artifact.review_reason = result.review_reason
+    if outcome:
+        outcome.summary = result.summary
+        outcome.disposition = result.disposition
+        outcome.extraction = result.extraction
+        outcome.extraction_valid = result.valid
+        outcome.review_required = result.review_required
+        outcome.review_reason = result.review_reason
         if latency_metrics is not None:
-            artifact.latency_metrics = latency_metrics
-        artifact.processing_status = proc_status
+            outcome.latency_metrics = latency_metrics
+        outcome.processing_status = proc_status
     else:
-        artifact = CallArtifact(
-            tenant_id=call.tenant_id,
+        outcome = CallOutcome(
+            workspace_id=call.workspace_id,
             call_id=call.id,
+            recording_bucket=None,
             recording_key=None,
             summary=result.summary,
             disposition=result.disposition,
@@ -217,6 +243,6 @@ def run_postprocess_for_call(
             latency_metrics=latency_metrics or {},
             processing_status=proc_status,
         )
-        db.add(artifact)
+        db.add(outcome)
     db.flush()
-    return artifact
+    return outcome

@@ -14,18 +14,12 @@ from engine.pipeline.extraction import extract_and_summarize_call, validate_extr
 
 
 def test_pricing_integer_paise_rounding() -> None:
-    # Unconnected calls cost 0 paise
     assert calculate_call_charge_paise(0, 500) == 0
     assert calculate_call_charge_paise(-5, 500) == 0
-    # 60s at 500 paise/min = 500 paise
     assert calculate_call_charge_paise(60, 500) == 500
-    # 30s at 500 paise/min = 250 paise
     assert calculate_call_charge_paise(30, 500) == 250
-    # 1s at 500 paise/min = 8.333 -> 8 paise
     assert calculate_call_charge_paise(1, 500) == 8
-    # 1s at 510 paise/min = 8.5 -> 9 paise (half-up)
     assert calculate_call_charge_paise(1, 510) == 9
-    # Max reservation uses ceiling
     assert calculate_max_reservation_paise(61, 500) == 509
 
 
@@ -49,7 +43,7 @@ def test_e164_normalization_and_csv_sanitization() -> None:
 
 def test_call_state_machine_prevents_terminal_regression() -> None:
     call = Call(
-        tenant_id="t1",
+        workspace_id="ws-1",
         agent_version_id="v1",
         direction="outbound",
         status="queued",
@@ -61,7 +55,6 @@ def test_call_state_machine_prevents_terminal_regression() -> None:
     assert transition_call_status(call, "completed", connected_seconds=42) is True
     assert call.billable_seconds == 42
 
-    # Out-of-order / duplicate regression attempts must fail safely
     assert transition_call_status(call, "ringing") is False
     assert transition_call_status(call, "failed") is False
     assert call.status == "completed"
@@ -81,14 +74,12 @@ def test_extraction_never_invents_missing_required_fields() -> None:
         agent_config={"extraction_schema": schema},
         call_status="completed",
     )
-    # customer_name was never spoken, so it must NOT be invented and call must require review
     assert "customer_name" not in result.extraction
     assert result.extraction["interested"] is True
     assert result.valid is False
     assert result.review_required is True
     assert "customer_name" in (result.review_reason or "")
 
-    # Invalid date type rejected
     ok, review, reason, _ = validate_extraction_payload(
         schema=[{"name": "preferred_date", "type": "date", "required": True}],
         candidate={"preferred_date": "next friday"},

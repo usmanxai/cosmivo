@@ -9,7 +9,10 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ../db/migrations:/docker-entrypoint-initdb.d:ro
+      - ../supabase/migrations/0001_init_cosmivo_core.sql:/docker-entrypoint-initdb.d/01_init_cosmivo_core.sql:ro
+      - ../supabase/migrations/0002_rls_and_security.sql:/docker-entrypoint-initdb.d/02_rls_and_security.sql:ro
+      - ../supabase/migrations/0003_storage_and_realtime.sql:/docker-entrypoint-initdb.d/03_storage_and_realtime.sql:ro
+      - ../supabase/seed.sql:/docker-entrypoint-initdb.d/04_seed.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U cosmivo"]
       interval: 5s

@@ -27,8 +27,8 @@ export const COSMIVO_TOKENS = {
     },
   },
   typography: {
-    heading: '"Space Grotesk", ui-sans-serif, system-ui, sans-serif',
-    body: '"Geist", "Inter", ui-sans-serif, system-ui, sans-serif',
+    heading: '"Sora", ui-sans-serif, system-ui, sans-serif',
+    body: '"DM Sans", ui-sans-serif, system-ui, sans-serif',
     mono: '"JetBrains Mono", ui-monospace, SFMono-Regular, monospace',
   },
 } as const;

@@ -21,7 +21,6 @@ def test_cross_tenant_idor_blocked_across_resources(client: TestClient) -> None:
     headers_a = {"Authorization": f"Bearer {tok_a}", "X-Workspace-Id": ws_a}
     headers_b = {"Authorization": f"Bearer {tok_b}", "X-Workspace-Id": ws_b}
 
-    # Tenant A creates knowledge source & agent
     ks = client.post(
         "/v1/knowledge-sources",
         json={"title": "Secret A Pricing", "content": "Our confidential enterprise discount is 40%."},
@@ -57,14 +56,14 @@ def test_cross_tenant_idor_blocked_across_resources(client: TestClient) -> None:
     assert ct.status_code == 201
     ct_id = ct.json()["id"]
 
-    # Tenant B attempts direct IDOR reads/mutations against Tenant A resources
+    # Workspace B attempts direct UUID lookups/mutations against Workspace A resources
     assert client.get(f"/v1/agents/{ag_id}", headers=headers_b).status_code == 404
+    assert client.get(f"/api/v1/agents/{ag_id}", headers=headers_b).status_code == 404
     assert client.patch(f"/v1/agents/{ag_id}", json={"name": "Hijacked"}, headers=headers_b).status_code == 404
     assert client.post(f"/v1/agents/{ag_id}/publish", headers=headers_b).status_code == 404
     assert client.delete(f"/v1/knowledge-sources/{ks_id}", headers=headers_b).status_code == 404
     assert client.get(f"/v1/contacts/{ct_id}", headers=headers_b).status_code == 404
 
-    # Tenant B knowledge search must never return Tenant A's content
     search_b = client.post(
         "/v1/knowledge-sources/search",
         json={"query": "confidential enterprise discount"},
@@ -77,7 +76,7 @@ def test_cross_tenant_idor_blocked_across_resources(client: TestClient) -> None:
 def test_platform_admin_route_blocks_non_admins(client: TestClient) -> None:
     tok, ws, _ = signup_and_create_workspace(client, "regular@user.in", "Normal Biz")
     res = client.get(
-        "/v1/admin/tenants",
+        "/v1/admin/workspaces",
         headers={"Authorization": f"Bearer {tok}", "X-Workspace-Id": ws},
     )
     assert res.status_code == 403
@@ -106,9 +105,7 @@ def test_webhook_hmac_and_replay_window() -> None:
     sig = hmac.new(secret.encode(), f"{now_ts}.".encode() + body, hashlib.sha256).hexdigest()
 
     assert verify_webhook_hmac(body, f"sha256={sig}", secret, now_ts) is True
-    # Tampered body fails
     assert verify_webhook_hmac(b'{"event_id":"evt_2"}', sig, secret, now_ts) is False
-    # Expired timestamp (> 300s old) rejected as replay
     old_ts = str(int(time.time()) - 600)
     old_sig = hmac.new(secret.encode(), f"{old_ts}.".encode() + body, hashlib.sha256).hexdigest()
     assert verify_webhook_hmac(body, old_sig, secret, old_ts) is False
@@ -125,7 +122,7 @@ def test_prompt_injection_and_tool_allowlist_guard() -> None:
     assert "<untrusted_caller_input>" in safe["untrusted_caller_input"]
     assert "<script>" not in safe["untrusted_caller_input"]
 
-    guard = ToolExecutionGuard(tenant_id="t1", call_id="c1", action_permissions=["record_opt_out"])
+    guard = ToolExecutionGuard(workspace_id="ws1", call_id="c1", action_permissions=["record_opt_out"])
     guard.validate("record_opt_out", {"reason": "caller asked"})
     with pytest.raises(CosmivoError):
         guard.validate("request_callback", {"preferred_time": "tomorrow"})

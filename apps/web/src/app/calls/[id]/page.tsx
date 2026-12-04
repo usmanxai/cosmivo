@@ -17,6 +17,7 @@ import {
 } from '@/components/ui/primitives';
 import { ApiClientError, apiFetch, formatPaiseToInr } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
+import { subscribeWorkspaceTableRealtime } from '@/lib/supabase';
 
 interface CallDetail {
   id: string;
@@ -95,6 +96,30 @@ export default function CallDetailPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!activeWorkspace?.id || !params.id) return;
+    const unsubTranscripts = subscribeWorkspaceTableRealtime({
+      channelName: `call-transcripts-${params.id}`,
+      table: 'call_transcripts',
+      filter: `call_id=eq.${params.id}`,
+      onChange: () => {
+        void load();
+      },
+    });
+    const unsubOutcomes = subscribeWorkspaceTableRealtime({
+      channelName: `call-outcomes-${params.id}`,
+      table: 'call_outcomes',
+      filter: `call_id=eq.${params.id}`,
+      onChange: () => {
+        void load();
+      },
+    });
+    return () => {
+      unsubTranscripts();
+      unsubOutcomes();
+    };
+  }, [activeWorkspace?.id, params.id, load]);
 
   async function handleOptOut() {
     if (!token || !activeWorkspace || !call) return;

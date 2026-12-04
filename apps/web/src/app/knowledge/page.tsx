@@ -141,7 +141,7 @@ export default function KnowledgePage() {
   return (
     <AppShell>
       <PageHeader
-        title="Tenant Knowledge Base"
+        title="Workspace Knowledge Base"
         description="Workspace-isolated text knowledge attached to AI Employees. P0 supports verified text sources; document/URL ingestion arrives in P1."
       />
 
@@ -201,7 +201,7 @@ export default function KnowledgePage() {
           </Card>
 
           <Card className="bg-[#FAF4EA]">
-            <h2 className="text-base font-semibold text-[#173F32]">Test Tenant Retrieval</h2>
+            <h2 className="text-base font-semibold text-[#173F32]">Test Workspace Retrieval</h2>
             <form onSubmit={handleSearch} className="mt-3 flex gap-2">
               <input
                 value={query}

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -46,7 +46,6 @@ _settings = get_settings()
 engine = _build_engine(_settings.cosmivo_database_url)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
-
 _initialized = False
 
 
@@ -64,7 +63,14 @@ def init_db() -> None:
     import app.db.models  # noqa: F401
     from app.db.seed import seed_default_voices
 
-    Base.metadata.create_all(bind=engine)
+    if engine.dialect.name == "sqlite":
+        Base.metadata.create_all(bind=engine)
+    else:
+        # Respect Supabase SQL migrations in Postgres; initialize missing tables only on blank DBs
+        inspector = inspect(engine)
+        if not inspector.has_table("workspaces"):
+            Base.metadata.create_all(bind=engine)
+
     with SessionLocal() as db:
         seed_default_voices(db)
     _initialized = True

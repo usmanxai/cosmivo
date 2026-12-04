@@ -7,9 +7,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.deps import TenantContext, get_tenant_context, require_roles
+from app.core.config import Settings, get_settings
+from app.core.deps import WorkspaceContext, get_workspace_context, require_roles
 from app.core.errors import CosmivoError
-from app.db.models import Call, Consent, Contact, Suppression
+from app.db.models import Call, Contact, ContactConsent, ImportBatch, SuppressionEntry
 from app.db.session import get_db
 from app.services.audit import record_audit_log
 from app.services.contacts import (
@@ -20,6 +21,8 @@ from app.services.contacts import (
     record_consent_evidence,
     upsert_contact,
 )
+from app.services.storage import store_private_object
+from packages.database import COSMIVO_STORAGE_BUCKETS
 
 router = APIRouter(tags=["Contacts & Suppression"])
 
@@ -57,13 +60,13 @@ class CreateSuppressionRequest(BaseModel):
 def _serialize_contact(db: Session, c: Contact) -> dict[str, Any]:
     return {
         "id": c.id,
-        "tenant_id": c.tenant_id,
+        "workspace_id": c.workspace_id,
         "phone_e164": c.phone_e164,
         "name": c.name,
         "source": c.source,
         "fields": c.fields or {},
-        "consent_valid": has_valid_consent(db, tenant_id=c.tenant_id, contact_id=c.id),
-        "suppressed": is_phone_suppressed(db, tenant_id=c.tenant_id, phone_e164=c.phone_e164),
+        "consent_valid": has_valid_consent(db, workspace_id=c.workspace_id, contact_id=c.id),
+        "suppressed": is_phone_suppressed(db, workspace_id=c.workspace_id, phone_e164=c.phone_e164),
         "created_at": c.created_at.isoformat(),
         "updated_at": c.updated_at.isoformat(),
     }
@@ -73,10 +76,10 @@ def _serialize_contact(db: Session, c: Contact) -> dict[str, Any]:
 def list_contacts(
     q: str | None = Query(default=None),
     limit: int = Query(default=25, ge=1, le=100),
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ) -> dict:
-    stmt = select(Contact).where(Contact.tenant_id == ctx.tenant_id)
+    stmt = select(Contact).where(Contact.workspace_id == ctx.workspace_id)
     if q:
         like_q = f"%{q.strip()}%"
         stmt = stmt.where((Contact.name.ilike(like_q)) | (Contact.phone_e164.ilike(like_q)))
@@ -88,12 +91,12 @@ def list_contacts(
 @router.post("/contacts", status_code=201)
 def create_contact(
     body: CreateContactRequest,
-    ctx: TenantContext = Depends(require_roles("owner", "admin", "operator")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin", "operator")),
     db: Session = Depends(get_db),
 ) -> dict:
     contact = upsert_contact(
         db,
-        tenant_id=ctx.tenant_id,
+        workspace_id=ctx.workspace_id,
         phone=body.phone_e164,
         name=body.name,
         source=body.source,
@@ -102,7 +105,7 @@ def create_contact(
     if body.consent_purpose and body.consent_evidence_ref:
         record_consent_evidence(
             db,
-            tenant_id=ctx.tenant_id,
+            workspace_id=ctx.workspace_id,
             actor_id=ctx.actor_id,
             contact_id=contact.id,
             purpose=body.consent_purpose,
@@ -118,23 +121,23 @@ def create_contact(
 @router.get("/contacts/{contact_id}")
 def get_contact_detail(
     contact_id: str,
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ) -> dict:
     contact = db.scalar(
-        select(Contact).where(Contact.id == contact_id, Contact.tenant_id == ctx.tenant_id)
+        select(Contact).where(Contact.id == contact_id, Contact.workspace_id == ctx.workspace_id)
     )
     if not contact:
         raise CosmivoError(404, "CONTACT_NOT_FOUND", "Contact not found")
 
     consents = db.scalars(
-        select(Consent)
-        .where(Consent.contact_id == contact.id, Consent.tenant_id == ctx.tenant_id)
-        .order_by(Consent.captured_at.desc())
+        select(ContactConsent)
+        .where(ContactConsent.contact_id == contact.id, ContactConsent.workspace_id == ctx.workspace_id)
+        .order_by(ContactConsent.captured_at.desc())
     ).all()
     calls = db.scalars(
         select(Call)
-        .where(Call.contact_id == contact.id, Call.tenant_id == ctx.tenant_id)
+        .where(Call.contact_id == contact.id, Call.workspace_id == ctx.workspace_id)
         .order_by(Call.created_at.desc())
         .limit(20)
     ).all()
@@ -167,15 +170,16 @@ def get_contact_detail(
 @router.post("/contacts/import", status_code=201)
 def import_contacts_csv(
     body: ImportContactsRequest,
-    ctx: TenantContext = Depends(require_roles("owner", "admin", "operator")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin", "operator")),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict:
     parsed = parse_csv_contacts(csv_text=body.csv_text, column_mapping=body.column_mapping)
     imported = 0
     for row in parsed["valid_rows"]:
         c = upsert_contact(
             db,
-            tenant_id=ctx.tenant_id,
+            workspace_id=ctx.workspace_id,
             phone=row["phone_e164"],
             name=row["name"],
             source="csv_import",
@@ -184,25 +188,53 @@ def import_contacts_csv(
         imported += 1
         if body.grant_consent_from_csv and row.get("consent_ref"):
             db.add(
-                Consent(
-                    tenant_id=ctx.tenant_id,
+                ContactConsent(
+                    workspace_id=ctx.workspace_id,
                     contact_id=c.id,
                     purpose=body.consent_purpose,
                     status="granted",
                     evidence_ref=row["consent_ref"],
                 )
             )
+
+    batch = ImportBatch(
+        workspace_id=ctx.workspace_id,
+        campaign_id=None,
+        created_by=ctx.actor_id,
+        total_rows=len(parsed["valid_rows"]) + len(parsed["invalid_rows"]) + parsed["duplicate_rows"],
+        valid_rows=len(parsed["valid_rows"]),
+        invalid_rows=len(parsed["invalid_rows"]),
+        eligible_rows=imported,
+        status="completed",
+        error_summary=parsed["invalid_rows"][:50],
+    )
+    db.add(batch)
+    db.flush()
+
+    bucket, path = store_private_object(
+        settings=settings,
+        bucket=COSMIVO_STORAGE_BUCKETS["imports"],
+        workspace_id=ctx.workspace_id,
+        resource_id=batch.id,
+        filename=f"{batch.id}.csv",
+        content=body.csv_text.encode("utf-8"),
+        content_type="text/csv; charset=utf-8",
+    )
+    batch.storage_bucket = bucket
+    batch.storage_path = path
+
     record_audit_log(
         db,
-        tenant_id=ctx.tenant_id,
+        workspace_id=ctx.workspace_id,
         actor_id=ctx.actor_id,
         action="contacts.csv_import",
-        resource_type="contact",
-        resource_id=ctx.tenant_id,
+        resource_type="import",
+        resource_id=batch.id,
         metadata={"imported": imported, "invalid": len(parsed["invalid_rows"])},
     )
     db.commit()
     return {
+        "import_id": batch.id,
         "imported_count": imported,
         "duplicate_rows": parsed["duplicate_rows"],
         "invalid_rows": parsed["invalid_rows"],
@@ -213,12 +245,12 @@ def import_contacts_csv(
 def add_contact_consent(
     contact_id: str,
     body: RecordConsentRequest,
-    ctx: TenantContext = Depends(require_roles("owner", "admin", "operator")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin", "operator")),
     db: Session = Depends(get_db),
 ) -> dict:
     consent = record_consent_evidence(
         db,
-        tenant_id=ctx.tenant_id,
+        workspace_id=ctx.workspace_id,
         actor_id=ctx.actor_id,
         contact_id=contact_id,
         purpose=body.purpose,
@@ -238,13 +270,13 @@ def add_contact_consent(
 @router.get("/suppressions")
 def list_suppressions(
     limit: int = Query(default=25, ge=1, le=100),
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ) -> dict:
     rows = db.scalars(
-        select(Suppression)
-        .where(Suppression.tenant_id == ctx.tenant_id)
-        .order_by(Suppression.created_at.desc())
+        select(SuppressionEntry)
+        .where(SuppressionEntry.workspace_id == ctx.workspace_id)
+        .order_by(SuppressionEntry.created_at.desc())
         .limit(limit)
     ).all()
     items = [
@@ -264,12 +296,12 @@ def list_suppressions(
 @router.post("/suppressions", status_code=201)
 def create_suppression(
     body: CreateSuppressionRequest,
-    ctx: TenantContext = Depends(require_roles("owner", "admin", "operator")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin", "operator")),
     db: Session = Depends(get_db),
 ) -> dict:
     suppression, cancelled = add_suppression(
         db,
-        tenant_id=ctx.tenant_id,
+        workspace_id=ctx.workspace_id,
         actor_id=ctx.actor_id,
         phone=body.phone_e164,
         reason=body.reason,
@@ -288,13 +320,13 @@ def create_suppression(
 @router.delete("/suppressions/{suppression_id}")
 def deactivate_suppression(
     suppression_id: str,
-    ctx: TenantContext = Depends(require_roles("owner", "admin")),
+    ctx: WorkspaceContext = Depends(require_roles("owner", "admin")),
     db: Session = Depends(get_db),
 ) -> dict:
     row = db.scalar(
-        select(Suppression).where(
-            Suppression.id == suppression_id,
-            Suppression.tenant_id == ctx.tenant_id,
+        select(SuppressionEntry).where(
+            SuppressionEntry.id == suppression_id,
+            SuppressionEntry.workspace_id == ctx.workspace_id,
         )
     )
     if not row:
@@ -302,10 +334,10 @@ def deactivate_suppression(
     row.active = False
     record_audit_log(
         db,
-        tenant_id=ctx.tenant_id,
+        workspace_id=ctx.workspace_id,
         actor_id=ctx.actor_id,
         action="suppression.deactivate",
-        resource_type="suppression",
+        resource_type="suppression_entry",
         resource_id=row.id,
         metadata={},
     )

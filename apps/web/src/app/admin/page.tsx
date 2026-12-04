@@ -15,7 +15,7 @@ import {
 import { ApiClientError, apiFetch, formatPaiseToInr } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 
-interface AdminTenant {
+interface AdminWorkspace {
   id: string;
   name: string;
   status: string;
@@ -24,16 +24,16 @@ interface AdminTenant {
   reserved_paise: number;
 }
 
-interface ProviderHealth {
-  stt: { configured: string; has_credentials: boolean };
-  llm: { configured: string; has_credentials: boolean };
-  tts: { configured: string; has_credentials: boolean };
-  telephony: { configured: string; allow_live_pstn: boolean; has_credentials: boolean };
+interface ProviderHealthItem {
+  configured?: string;
+  mode?: string;
+  has_credentials?: boolean;
+  supabase_configured?: boolean;
 }
 
 interface AuditEntry {
   id: string;
-  tenant_id: string;
+  workspace_id: string;
   action: string;
   resource_type: string;
   created_at: string;
@@ -41,13 +41,13 @@ interface AuditEntry {
 
 export default function PlatformAdminPage() {
   const { token, user } = useAuth();
-  const [tenants, setTenants] = useState<AdminTenant[]>([]);
-  const [health, setHealth] = useState<ProviderHealth | null>(null);
+  const [workspaces, setWorkspaces] = useState<AdminWorkspace[]>([]);
+  const [health, setHealth] = useState<Record<string, ProviderHealthItem> | null>(null);
   const [audits, setAudits] = useState<AuditEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<{ message: string; denied: boolean } | null>(null);
 
-  const [grantTenantId, setGrantTenantId] = useState('');
+  const [grantWorkspaceId, setGrantWorkspaceId] = useState('');
   const [grantAmountRupees, setGrantAmountRupees] = useState('500');
   const [grantRef, setGrantRef] = useState('Pilot verified manual grant');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
@@ -57,15 +57,15 @@ export default function PlatformAdminPage() {
     setLoading(true);
     setError(null);
     try {
-      const [tn, ph, au] = await Promise.all([
-        apiFetch<{ items: AdminTenant[] }>('/admin/tenants', { token }),
-        apiFetch<ProviderHealth>('/admin/provider-health', { token }),
+      const [ws, ph, au] = await Promise.all([
+        apiFetch<{ items: AdminWorkspace[] }>('/admin/workspaces', { token }),
+        apiFetch<Record<string, ProviderHealthItem>>('/admin/provider-health', { token }),
         apiFetch<{ items: AuditEntry[] }>('/admin/audit-logs?limit=25', { token }),
       ]);
-      setTenants(tn.items);
+      setWorkspaces(ws.items);
       setHealth(ph);
       setAudits(au.items);
-      if (tn.items[0] && !grantTenantId) setGrantTenantId(tn.items[0].id);
+      if (ws.items[0] && !grantWorkspaceId) setGrantWorkspaceId(ws.items[0].id);
     } catch (err) {
       if (err instanceof ApiClientError) {
         setError({ message: err.message, denied: err.status === 403 });
@@ -75,7 +75,7 @@ export default function PlatformAdminPage() {
     } finally {
       setLoading(false);
     }
-  }, [token, grantTenantId]);
+  }, [token, grantWorkspaceId]);
 
   useEffect(() => {
     void load();
@@ -83,16 +83,16 @@ export default function PlatformAdminPage() {
 
   async function handleCreditGrant(e: FormEvent) {
     e.preventDefault();
-    if (!token || !grantTenantId) return;
+    if (!token || !grantWorkspaceId) return;
     setFeedback(null);
     const amountPaise = Math.round(Number(grantAmountRupees) * 100);
     try {
-      await apiFetch(`/admin/tenants/${grantTenantId}/wallet-adjustments`, {
+      await apiFetch(`/admin/workspaces/${grantWorkspaceId}/wallet-adjustments`, {
         method: 'POST',
         token,
         body: { amount_paise: amountPaise, reference: grantRef },
       });
-      setFeedback({ type: 'success', msg: `Credited ${formatPaiseToInr(amountPaise)} to tenant.` });
+      setFeedback({ type: 'success', msg: `Credited ${formatPaiseToInr(amountPaise)} to workspace.` });
       await load();
     } catch (err) {
       setFeedback({
@@ -102,17 +102,17 @@ export default function PlatformAdminPage() {
     }
   }
 
-  async function toggleSuspend(tenant: AdminTenant) {
+  async function toggleSuspend(ws: AdminWorkspace) {
     if (!token) return;
     const endpoint =
-      tenant.status === 'suspended'
-        ? `/admin/tenants/${tenant.id}/unsuspend`
-        : `/admin/tenants/${tenant.id}/suspend`;
+      ws.status === 'suspended'
+        ? `/admin/workspaces/${ws.id}/unsuspend`
+        : `/admin/workspaces/${ws.id}/suspend`;
     try {
       await apiFetch(endpoint, {
         method: 'POST',
         token,
-        body: tenant.status === 'suspended' ? undefined : { reason: 'Platform admin operational suspension' },
+        body: ws.status === 'suspended' ? undefined : { reason: 'Platform admin operational suspension' },
       });
       await load();
     } catch (err) {
@@ -138,7 +138,7 @@ export default function PlatformAdminPage() {
     <AppShell>
       <PageHeader
         title="Platform Admin Console"
-        description="Audited operator surface for tenant suspension, verified manual INR credit grants, and provider health."
+        description="Audited operator surface for workspace suspension, verified manual INR credit grants, and provider health."
       />
 
       <div className="mb-4">
@@ -151,25 +151,26 @@ export default function PlatformAdminPage() {
         <ErrorState message={error.message} permissionDenied={error.denied} onRetry={load} />
       ) : (
         <div className="space-y-6">
-          {/* Provider Health */}
           {health ? (
-            <div className="grid gap-4 sm:grid-cols-4">
-              {Object.entries(health).map(([k, info]) => (
-                <Card key={k} className="bg-[#FAF4EA]">
-                  <div className="text-xs font-semibold uppercase text-[#61766B]">{k}</div>
-                  <div className="mt-1 font-mono text-sm font-bold text-[#173F32]">
-                    {info.configured}
-                  </div>
-                  <Badge tone={info.has_credentials ? 'success' : 'beige'} className="mt-2">
-                    {info.has_credentials ? 'Credentials present' : 'Dev/Mock mode'}
-                  </Badge>
-                </Card>
-              ))}
+            <div className="grid gap-4 sm:grid-cols-3 lg:grid-cols-6">
+              {Object.entries(health).map(([k, info]) => {
+                const ready = Boolean(info.has_credentials ?? info.supabase_configured ?? info.mode === 'supabase');
+                return (
+                  <Card key={k} className="bg-[#FAF4EA]">
+                    <div className="text-xs font-semibold uppercase text-[#61766B]">{k}</div>
+                    <div className="mt-1 font-mono text-sm font-bold text-[#173F32]">
+                      {info.configured ?? info.mode ?? '-'}
+                    </div>
+                    <Badge tone={ready ? 'success' : 'beige'} className="mt-2">
+                      {ready ? 'Configured' : 'Dev/Mock'}
+                    </Badge>
+                  </Card>
+                );
+              })}
             </div>
           ) : null}
 
           <div className="grid gap-6 lg:grid-cols-12">
-            {/* Manual Credit Grant */}
             <Card className="lg:col-span-4">
               <div className="flex items-center gap-2">
                 <Coins className="h-4 w-4 text-[#173F32]" />
@@ -177,15 +178,15 @@ export default function PlatformAdminPage() {
               </div>
               <form onSubmit={handleCreditGrant} className="mt-4 space-y-3">
                 <div>
-                  <label className="block text-xs font-medium text-[#173F32]">Tenant Workspace</label>
+                  <label className="block text-xs font-medium text-[#173F32]">Workspace</label>
                   <select
-                    value={grantTenantId}
-                    onChange={(e) => setGrantTenantId(e.target.value)}
+                    value={grantWorkspaceId}
+                    onChange={(e) => setGrantWorkspaceId(e.target.value)}
                     className="mt-1 w-full rounded-lg border border-[#DDD6C8] bg-[#FFFFFF] px-3 py-2 text-sm"
                   >
-                    {tenants.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name} ({formatPaiseToInr(t.available_paise)})
+                    {workspaces.map((ws) => (
+                      <option key={ws.id} value={ws.id}>
+                        {ws.name} ({formatPaiseToInr(ws.available_paise)})
                       </option>
                     ))}
                   </select>
@@ -216,7 +217,6 @@ export default function PlatformAdminPage() {
               </form>
             </Card>
 
-            {/* Tenants */}
             <Card className="lg:col-span-8">
               <h2 className="text-base font-semibold text-[#173F32]">Workspaces</h2>
               <div className="mt-4 overflow-x-auto">
@@ -230,26 +230,26 @@ export default function PlatformAdminPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#EDE9DF]">
-                    {tenants.map((t) => (
-                      <tr key={t.id}>
+                    {workspaces.map((ws) => (
+                      <tr key={ws.id}>
                         <td className="py-2.5 pr-3">
-                          <div className="font-medium text-[#173F32]">{t.name}</div>
-                          <div className="font-mono text-[11px] text-[#61766B]">{t.id}</div>
+                          <div className="font-medium text-[#173F32]">{ws.name}</div>
+                          <div className="font-mono text-[11px] text-[#61766B]">{ws.id}</div>
                         </td>
                         <td className="py-2.5 pr-3">
-                          <Badge tone={t.status === 'active' ? 'success' : 'danger'}>{t.status}</Badge>
+                          <Badge tone={ws.status === 'active' ? 'success' : 'danger'}>{ws.status}</Badge>
                         </td>
                         <td className="py-2.5 pr-3 font-mono text-xs">
-                          {formatPaiseToInr(t.available_paise)}
+                          {formatPaiseToInr(ws.available_paise)}
                         </td>
                         <td className="py-2.5">
                           <Button
                             size="sm"
-                            variant={t.status === 'suspended' ? 'outline' : 'danger'}
-                            onClick={() => toggleSuspend(t)}
+                            variant={ws.status === 'suspended' ? 'outline' : 'danger'}
+                            onClick={() => toggleSuspend(ws)}
                           >
                             <ShieldAlert className="h-3.5 w-3.5" />
-                            {t.status === 'suspended' ? 'Unsuspend' : 'Suspend'}
+                            {ws.status === 'suspended' ? 'Unsuspend' : 'Suspend'}
                           </Button>
                         </td>
                       </tr>
@@ -260,16 +260,15 @@ export default function PlatformAdminPage() {
             </Card>
           </div>
 
-          {/* Audit Logs */}
           <Card>
-            <h2 className="text-base font-semibold text-[#173F32]">Recent Privileged & Tenant Audit Logs</h2>
+            <h2 className="text-base font-semibold text-[#173F32]">Recent Privileged &amp; Workspace Audit Logs</h2>
             <div className="mt-3 max-h-64 overflow-y-auto text-xs">
               <table className="w-full text-left">
                 <thead className="border-b border-[#DDD6C8] uppercase text-[#61766B]">
                   <tr>
                     <th className="py-1.5 pr-3">Action</th>
                     <th className="py-1.5 pr-3">Resource</th>
-                    <th className="py-1.5 pr-3">Tenant</th>
+                    <th className="py-1.5 pr-3">Workspace</th>
                     <th className="py-1.5">Time</th>
                   </tr>
                 </thead>
@@ -278,7 +277,7 @@ export default function PlatformAdminPage() {
                     <tr key={a.id}>
                       <td className="py-2 pr-3 font-mono text-[#173F32]">{a.action}</td>
                       <td className="py-2 pr-3">{a.resource_type}</td>
-                      <td className="py-2 pr-3 font-mono text-[#61766B]">{a.tenant_id.slice(0, 8)}...</td>
+                      <td className="py-2 pr-3 font-mono text-[#61766B]">{a.workspace_id.slice(0, 8)}...</td>
                       <td className="py-2 text-[#61766B]">{new Date(a.created_at).toLocaleString()}</td>
                     </tr>
                   ))}

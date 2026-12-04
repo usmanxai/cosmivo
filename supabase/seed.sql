@@ -1,5 +1,5 @@
--- Cosmivo P0 Supported Voices (English, Hindi, Telugu — FR-06)
-INSERT INTO voices (provider, provider_voice_id, display_name, locale, language_label, style, enabled)
+-- Cosmivo Supabase Seed Data (P0 Supported Multilingual Voice Presets — FR-06)
+INSERT INTO public.voices (provider, provider_voice_id, display_name, locale, language_label, style, enabled)
 VALUES
   ('sarvam', 'sarvam-meera-en', 'Meera (English - India)', 'en-IN', 'English (India)', 'Warm, clear professional', TRUE),
   ('sarvam', 'sarvam-arvind-en', 'Arvind (English - India)', 'en-IN', 'English (India)', 'Calm, authoritative', TRUE),

@@ -28,7 +28,7 @@ class Settings(BaseSettings):
 
     cosmivo_database_url: str = Field(default_factory=_default_database_url)
 
-    cosmivo_auth_mode: Literal["local", "supabase"] = "local"
+    cosmivo_auth_mode: Literal["supabase", "dev_stub"] = "supabase"
     cosmivo_jwt_secret: str = "cosmivo-dev-only-jwt-secret-change-in-production-32chars"
     cosmivo_access_token_ttl_minutes: int = 60
     cosmivo_media_token_ttl_seconds: int = 300
@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     supabase_anon_key: str = ""
     supabase_service_role_key: str = ""
     supabase_jwt_secret: str = ""
+
+    cosmivo_storage_mode: Literal["supabase", "local"] = "local"
 
     cosmivo_stt_provider: Literal["mock", "sarvam", "deepgram"] = "mock"
     cosmivo_llm_provider: Literal["mock", "gemini", "openai"] = "mock"
@@ -68,6 +70,10 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_secrets(self) -> Settings:
         if self.cosmivo_env in {"staging", "production"}:
+            if self.cosmivo_auth_mode != "supabase":
+                raise ValueError("COSMIVO_AUTH_MODE must be 'supabase' in staging/production")
+            if not self.supabase_url or not self.supabase_anon_key:
+                raise ValueError("SUPABASE_URL and SUPABASE_ANON_KEY must be set in staging/production")
             if (
                 not self.cosmivo_jwt_secret
                 or "CHANGE_ME" in self.cosmivo_jwt_secret
@@ -90,6 +96,12 @@ class Settings(BaseSettings):
             for email in self.cosmivo_platform_admin_emails.split(",")
             if email.strip()
         }
+
+    @property
+    def effective_storage_mode(self) -> Literal["supabase", "local"]:
+        if self.cosmivo_storage_mode == "supabase" and self.supabase_url and self.supabase_service_role_key:
+            return "supabase"
+        return "local"
 
 
 @lru_cache(maxsize=1)

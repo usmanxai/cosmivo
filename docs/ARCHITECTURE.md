@@ -1,62 +1,76 @@
 # Cosmivo System Architecture
 
-## 1. Architectural Pattern (PRD Section 07)
+Cosmivo is an outbound-first AI calling SaaS platform built for Indian multilingual workflows (`en-IN`, `hi-IN`, `te-IN`). It enforces a Supabase-backed multi-tenant control plane, mandatory pre-dial compliance checks, atomic prepaid wallet reservations, and a separated low-latency Python voice runtime.
 
-Cosmivo uses a **modular monolith** for the P0 pilot with clear runtime separation between:
-1. **`apps/web`** — Next.js (App Router, TypeScript, Tailwind CSS) serving the marketing landing page, authentication flows, onboarding, operator dashboard, AI Employee Studio, browser voice test panel, calling/campaigns/contacts/knowledge/ledger screens, and restricted Platform Admin console.
-2. **`apps/api`** — FastAPI REST + WebSocket control plane handling tenant derivation, RBAC authorization, agent versioning, contact/consent/suppression management, mandatory dispatch gate, wallet reservations/settlement, webhooks, and browser media session authentication.
-3. **`engine/`** — Real-time conversational voice pipeline and provider-agnostic adapters:
-   - `engine/adapters/`: Abstract contracts (`SpeechToTextProvider`, `LLMProvider`, `TextToSpeechProvider`, `TelephonyProvider`, `VoicePipelineRuntime`) plus development/mock adapters and configurable production adapter stubs (Sarvam, Deepgram, Gemini, OpenAI, Exotel/licensed telephony).
-   - `engine/pipeline/`: Audio session loop, turn management, barge-in cancellation with turn IDs, latency instrumentation (`speech_detected_at`, `transcription_completed_at`, `llm_started_at`, `first_llm_token_at`, `tts_started_at`, `first_audio_response_at`), prompt injection framing, and post-call summary/structured extraction validator.
-   - `engine/tools/`: Typed tool registry with tenant scope, allowlist enforcement, idempotency keys, and opt-out detection/execution.
-4. **`workers/`** — Durable PostgreSQL-backed background workers (`SELECT FOR UPDATE SKIP LOCKED` lease model):
-   - `workers/dispatch/`: Campaign & instant-lead call dispatching through the Mandatory Dispatch Gate and wallet pre-authorization.
-   - `workers/postprocess/`: Asynchronous summary generation, structured outcome extraction, schema validation, and review flagging.
-   - `workers/webhooks/`: Webhook retry and dead-letter infrastructure (schema/contract ready for P1 outbound CRM delivery).
-5. **`db/migrations/`** — Authoritative PostgreSQL + `pgvector` + Row Level Security (RLS) SQL migrations enforcing tenant ownership via `tenant_id` and composite `(tenant_id, id)` foreign keys.
-6. **`packages/`** — Shared contracts (`packages/types`) and design tokens (`packages/ui`).
+---
 
-## 2. Core Domain Abstraction
+## 1. High-Level Topology
 
+```text
+                        COSMIVO
+
+                ┌────────────────────┐
+                │   Next.js Client   │
+                │ Dashboard / Admin  │
+                └─────────┬──────────┘
+                          │
+                 Supabase Auth (JWT)
+                          │
+                          ▼
+                 ┌──────────────────┐
+                 │     FastAPI      │
+                 │  Control Plane   │
+                 └────────┬─────────┘
+                          │
+              ┌───────────┼────────────┐
+              │           │            │
+              ▼           ▼            ▼
+        PostgreSQL     Storage      Job Queue
+        + pgvector     Private      PostgreSQL
+              │                         │
+              │                         ▼
+              │                    Workers
+              │               (dispatcher,
+              │                postprocess,
+              │                webhooks)
+              │                         │
+              │                         ▼
+              │                  Telephony Adapter
+              │                         ↕
+              │                  Cosmivo Engine
+              │                 (Python + Pipecat)
+              │                         │
+              │             ┌───────────┼───────────┐
+              │             ▼           ▼           ▼
+              │            STT         LLM         TTS
+              │
+              └──── Supabase Realtime (calls, transcripts,
+                    outcomes, campaigns, jobs)
 ```
-Workspace (Tenant)
-  └── AI Employee (Agent)
-        └── Immutable Published Version (AgentVersion, SHA-256 config hash)
-              └── Deployment (Browser Test Session | Instant Lead | Campaign | Single Approved Call)
-                    └── Conversation (Call, monotonic transport state + independent post-processing state)
-                          └── Outcome (Disposition taxonomy + validated structured extraction JSON)
-                                └── Action (Opt-out suppression | Allowlisted tool execution)
-```
 
-## 3. Logical Data Flow
+---
 
-1. **Browser Voice Test (FR-04)**:
-   - Operator clicks "Start Test" → `POST /v1/agents/{id}/test-sessions` validates tenant membership, active agent version (or latest draft explicitly tagged `test_draft`, never altering published version history), and language/voice compatibility.
-   - API issues a **short-lived single-use media token** (hashed at rest) bound to `session_id` and `direction = 'browser_test'`.
-   - Browser connects to `WS /v1/media/{session_id}?token=...`.
-   - Engine enforces **strict PSTN isolation**: browser test sessions cannot invoke `TelephonyProvider.dial()` and create zero billable PSTN ledger debits.
-2. **Approved Outbound / Instant Lead / Campaign Dispatch (FR-11, FR-12, FR-14)**:
-   - Inbound request or CSV launch enqueues a durable job (`jobs` table with `dedupe_key`) and validates payload/idempotency (`idempotency_records`).
-   - Dispatch worker claims leased job (`SELECT FOR UPDATE SKIP LOCKED` on Postgres; atomic compare-and-lease in SQLite local mode).
-   - **Mandatory Dispatch Gate** checks fail-closed:
-     1. Tenant active (`status == 'active'`) & business verified
-     2. Agent has a published immutable `agent_version_id`
-     3. Approved outbound phone number / channel healthy (or explicit sandbox/dev mode when no live PSTN credentials exist)
-     4. Valid, non-revoked consent evidence for `(tenant_id, contact_id)`
-     5. No active suppression for `(tenant_id, phone_e164)`
-     6. Current IST time inside configured TRAI calling window (09:00–21:00 IST default)
-     7. Daily/campaign limits not exceeded
-     8. Wallet atomic reservation (`available_paise >= max_call_cost_paise`) under row lock
-   - Once reserved, dispatcher persists correlation before calling `TelephonyProvider.dial(...)`.
-   - Call transitions monotonically: `queued → reserved → dialing → ringing → connected → completed | busy | no_answer | failed | canceled | blocked`.
-   - Terminal webhook / session completion triggers:
-     1. Exact ledger settlement (connected seconds pro-rata rounded to nearest paise; unconnected calls charge 0 paise and release full reservation).
-     2. Asynchronous post-processing job (`postprocess_call`) generating summary, disposition taxonomy, and schema-validated extraction (flagging `review_required` if required fields missing or invalid).
+## 2. Repository Layout
 
-## 4. Database Strategy (Local Dev vs Production PostgreSQL)
+| Directory | Responsibility |
+|---|---|
+| `supabase/` | Canonical `config.toml`, SQL migrations (`0001_init_cosmivo_core.sql`, `0002_rls_and_security.sql`, `0003_storage_and_realtime.sql`), and `seed.sql` |
+| `apps/api/` | FastAPI trusted control plane (`/v1/*` and `/api/v1/*`): Supabase JWT validation, workspace RBAC, dispatch gate, prepaid billing ledger, CSV imports, storage signed URLs, webhooks |
+| `apps/web/` | Next.js App Router dashboard, public AI calling showcase & browser test UI, Supabase Auth + Realtime client (`NEXT_PUBLIC_SUPABASE_ANON_KEY` only) |
+| `engine/` | Dedicated low-latency voice runtime (`pipeline/`, `providers/`, `runtime/pipecat_worker.py`, `tools/`, `adapters/`) decoupled from Supabase Edge Functions |
+| `workers/` | Durable PostgreSQL queue consumers: `dispatcher/`, `postprocess/`, `webhooks/` (`workers/runner.py`) |
+| `packages/` | Shared cross-stack contracts: `types/` (TypeScript types), `database/` (canonical table, bucket & realtime catalog in Python + TS), `ui/` (theme & typography tokens) |
+| `docs/` | Architecture, database, Supabase, security, provider, setup, and release documentation |
 
-- **Authoritative Schema**: `db/migrations/0001_init_core.sql` and `db/migrations/0002_rls_and_ledger_guards.sql` define the full Supabase/PostgreSQL 16 schema with `pgvector`, `CHECK` constraints, `SELECT FOR UPDATE SKIP LOCKED`, composite `(tenant_id, id)` foreign keys, immutable ledger triggers, and RLS policies.
-- **Runtime Application ORM**: SQLAlchemy 2.x maps all tables with typed models and supports both:
-  - `postgresql+psycopg://...` (production/Supabase/Docker Postgres)
-  - `sqlite:///...` (local Windows development & CI unit/integration runs without requiring Docker/Postgres locally, while preserving tenant checks, foreign keys, optimistic/row locking semantics, and identical schema contracts).
-- Note: Application-layer authorization and tenant scoping are **always enforced** regardless of whether PostgreSQL RLS is active (defense-in-depth per PRD Section 07).
+---
+
+## 3. Core Data & Control Flows
+
+1. **Identity & Workspace Authorization**:
+   Users sign up / sign in through Supabase Auth (`auth.users`). FastAPI validates bearer JWTs and auto-syncs `profiles`, resolving tenant access strictly through `workspace_members -> workspaces`.
+2. **Pre-Dial Compliance Dispatch Gate (`apps/api/app/services/dispatch_gate.py`)**:
+   Every outbound call (`POST /v1/calls`, Instant Lead webhook, or campaign dispatch) must pass: verified email -> active workspace -> published agent version -> valid voice/locale pair -> active consent -> not in `suppression_entries` -> calling window (`09:00–21:00` local timezone) -> configured telephony provider -> sufficient prepaid `wallets.balance_paise` reservation -> atomic `credit_reservations` + `wallet_ledger` hold -> enqueue durable `jobs` row.
+3. **Voice Conversation Execution (`engine/runtime/pipecat_worker.py` & `engine/pipeline/runtime.py`)**:
+   Browser WebSocket test sessions (`/v1/media/{session_id}`) never dial PSTN. Real-time turns stream partial/final transcripts (`call_transcripts`), run prompt-injection wrapping (`engine/pipeline/prompt_guard.py`), enforce tool allowlists (`engine/tools/registry.py`), support barge-in interruption, and trigger in-call opt-out (`POST /v1/calls/{id}/opt-out`).
+4. **Post-Call Settlement & Extraction (`workers/postprocess/worker.py`)**:
+   Terminal call events enqueue `postprocess` and `billing` settle jobs: atomic ledger settlement based on connected duration (`rate_snapshots`), credit reservation release of unused hold, structured outcome validation (`call_outcomes` flagged `needs_review` on invalid schema), and `outbox_events` publication for webhook delivery.

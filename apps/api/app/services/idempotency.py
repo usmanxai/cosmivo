@@ -20,7 +20,7 @@ def compute_request_hash(payload: Any) -> str:
 def check_idempotency(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     route: str,
     key: str,
     request_payload: Any,
@@ -28,7 +28,7 @@ def check_idempotency(
     request_hash = compute_request_hash(request_payload)
     existing = db.scalar(
         select(IdempotencyRecord).where(
-            IdempotencyRecord.tenant_id == tenant_id,
+            IdempotencyRecord.workspace_id == workspace_id,
             IdempotencyRecord.route == route,
             IdempotencyRecord.key == key,
         )
@@ -47,7 +47,7 @@ def check_idempotency(
 def save_idempotency_record(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     route: str,
     key: str,
     request_hash: str,
@@ -56,7 +56,7 @@ def save_idempotency_record(
     ttl_hours: int = 48,
 ) -> IdempotencyRecord:
     rec = IdempotencyRecord(
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         key=key,
         route=route,
         request_hash=request_hash,

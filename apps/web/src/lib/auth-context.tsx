@@ -11,6 +11,7 @@ import {
 } from 'react';
 import type { Workspace } from '@cosmivo/types';
 import { apiFetch } from '@/lib/api';
+import { getSupabaseClient } from '@/lib/supabase';
 
 export interface AuthUser {
   id: string;
@@ -46,6 +47,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   const logout = useCallback(() => {
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      void supabase.auth.signOut();
+    }
     setToken(null);
     setUser(null);
     setWorkspaces([]);
@@ -82,6 +87,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      let active = true;
+      supabase.auth.getSession().then(({ data }) => {
+        if (!active) return;
+        const accessToken = data.session?.access_token ?? null;
+        if (!accessToken) {
+          setLoading(false);
+          return;
+        }
+        setToken(accessToken);
+        void refreshMeWithToken(accessToken);
+      });
+
+      const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+        const nextToken = session?.access_token ?? null;
+        if (!nextToken) {
+          setToken(null);
+          setUser(null);
+          setWorkspaces([]);
+          setActiveWorkspaceIdState(null);
+          setLoading(false);
+          return;
+        }
+        setToken(nextToken);
+        void refreshMeWithToken(nextToken);
+      });
+
+      return () => {
+        active = false;
+        sub.subscription.unsubscribe();
+      };
+    }
+
     const storedToken =
       typeof window !== 'undefined' ? window.localStorage.getItem(TOKEN_KEY) : null;
     if (!storedToken) {
@@ -99,8 +138,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setWorkspaces(nextWorkspaces);
       const nextWs = nextWorkspaces[0]?.id ?? null;
       setActiveWorkspaceIdState(nextWs);
-      if (typeof window !== 'undefined') {
-        window.localStorage.setItem(TOKEN_KEY, nextToken);
+      if (typeof window !== 'undefined' && nextToken) {
+        if (!getSupabaseClient()) {
+          window.localStorage.setItem(TOKEN_KEY, nextToken);
+        }
         if (nextWs) {
           window.localStorage.setItem(WORKSPACE_KEY, nextWs);
         }

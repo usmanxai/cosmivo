@@ -1,35 +1,41 @@
-# Cosmivo Security & Privacy Engineering
+# Cosmivo Security & Multi-Tenant Threat Model
 
-Aligned with PRD Section 13 (Security & Privacy Engineering) and Section 14 (India-first Compliance & Safety).
+This document captures the security controls implemented across Supabase, FastAPI, Workers, the Python Voice Engine, and Next.js.
 
-## 1. Multi-Tenant Isolation
-- Every tenant-owned database record carries `tenant_id UUID NOT NULL`.
-- PostgreSQL migrations enforce composite `(tenant_id, id)` foreign keys across child entities (`agent_versions`, `knowledge_sources`, `knowledge_chunks`, `consents`, `campaign_contacts`, `calls`, `call_events`, `transcript_segments`, `call_artifacts`, `ledger_entries`) plus Row-Level Security (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`).
-- FastAPI derives `tenant_id` **only** from the authenticated user's active membership (`X-Workspace-Id` validated against `memberships`) or hashed scoped API key (`api_keys`), never trusting tenant IDs from request bodies or query strings without verifying membership.
-- Cross-tenant resource lookups return `404` (inaccessible resource) or `403` without leaking existence.
+---
 
-## 2. Authentication, RBAC & Credentials
-- Passwords hashed with `PBKDF2-HMAC-SHA256` (310,000+ iterations, per-user random salt, constant-time verification).
-- Email verification required before workspace creation (`FR-01`).
-- Short-lived JWT access tokens (`<= 60m`) plus short-lived single-use media tokens (`<= 5m`) hashed in `media_sessions`.
-- Roles: `owner`, `admin`, `operator`, `analyst`, plus global `platform_admin` (MFA enforcement flag + audited privileged actions).
-- Scoped integration API keys (`csmv_live_...`) display the plaintext secret **once** at creation; only SHA-256 hashes + prefixes are stored.
-- Service keys and provider API keys exist solely in server environment variables and are never sent to the browser or exposed to LLM tool context.
+## 1. Universal Tenant Isolation & Supabase RLS
 
-## 3. Webhook & Network Security
-- Inbound webhooks (`POST /v1/webhooks/telephony/{provider}`, `POST /v1/webhooks/payments/razorpay`) verify HMAC-SHA256 signatures over the raw request body and enforce timestamp tolerance (`<= 300s`) before acknowledging.
-- Instant lead endpoint (`POST /v1/leads/instant`) requires authenticated tenant scope (`API Key` or `JWT`) + `Idempotency-Key` + `external_event_id`. Reusing the same `Idempotency-Key` with a different SHA-256 request payload hash returns `409 Conflict`.
-- Outbound webhook destination URLs are validated against an SSRF guard rejecting non-HTTPS schemes, loopback (`127.0.0.0/8`, `::1`), RFC1918 private subnets, link-local metadata (`169.254.169.254`), and private DNS resolutions.
+- **Schema enforcement**: Every tenant-owned table (`36` public tables in `supabase/migrations/0001_init_cosmivo_core.sql`) carries `workspace_id` and composite `(workspace_id, id)` foreign keys where relationships cross entities.
+- **Row Level Security (`0002_rls_and_security.sql`)**:
+  - `ENABLE ROW LEVEL SECURITY` on all `36` public tables (`profiles`, `workspaces`, `workspace_members`, `voices`, `agents`, `agent_versions`, `knowledge_sources`, `agent_knowledge_sources`, `knowledge_chunks`, `contacts`, `contact_consents`, `suppression_entries`, `phone_numbers`, `rate_snapshots`, `campaigns`, `campaign_contacts`, `imports`, `calls`, `call_events`, `call_messages`, `call_transcripts`, `call_outcomes`, `voice_sessions`, `lead_events`, `wallets`, `wallet_ledger`, `credit_reservations`, `usage_records`, `payments`, `jobs`, `outbox_events`, `integrations`, `webhook_deliveries`, `api_keys`, `audit_logs`, `idempotency_records`).
+  - Authorization flows strictly through `auth.uid() -> cosmivo_current_user_id() -> workspace_members -> workspace_id -> resource` (`cosmivo_is_workspace_member(workspace_id, required_roles)`).
+- **Control-Plane Membership Verification (`apps/api/app/core/deps.py`)**:
+  - Knowing an arbitrary valid resource UUID (e.g. `GET /api/v1/agents/{workspace_b_agent_id}`) is rejected with `403` / `404` when the caller lacks membership in that workspace.
+  - Platform admin endpoints require `require_platform_admin` using configured operator emails (`COSMIVO_PLATFORM_ADMIN_EMAILS`).
 
-## 4. Voice Engine & Prompt Injection Defense
-- Caller speech transcripts and retrieved tenant knowledge chunks are wrapped as untrusted data blocks, never concatenated into system privileges.
-- Tool execution strictly validates:
-  1. Tool name is in the agent version's `action_permissions` allowlist
-  2. Typed JSON schema arguments
-  3. Tenant & call scope
-  4. Idempotency key for mutating operations (e.g., recording opt-out suppression)
-- PII redaction filter masks phone numbers (`+91XXXXXX1234`), emails, and transcript text from structured operational logs.
+---
 
-## 5. Rate Limiting & Abuse Controls
-- Sliding-window rate limiting per IP, API key, and tenant on auth, instant leads, media session issuance, and outbound call queuing (`429 RATE_LIMITED`).
-- CSV import enforces max file size (`5 MB`) and max row count (`10,000` rows in pilot) plus formula-injection sanitization on exported/displayed cells.
+## 2. Credential & Key Segregation
+
+- **No password database**: Cosmivo stores zero passwords (`password_hash` does not exist in `profiles` or any `public.*` table). Authentication delegates to Supabase Auth (`auth.users`).
+- **No `SUPABASE_SERVICE_ROLE_KEY` in browser**: Browser code (`apps/web/src/lib/supabase.ts`) initializes only with `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY`. Production startup rejects unsafe dev flags (`COSMIVO_AUTH_MODE=dev_stub`, insecure `COSMIVO_JWT_SECRET`, or live PSTN without Exotel secrets).
+- **Server-side provider keys**: Speech/LLM/Telephony API keys (`SARVAM_API_KEY`, `DEEPGRAM_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `EXOTEL_*`) remain solely in FastAPI, Engine, and Worker environments.
+- **Scoped API keys (`api_keys`)**: Stored only as `SHA-256` hashes with explicit scopes, optional expiration, and instant revocation.
+
+---
+
+## 3. Private Storage & Signed Access
+
+- Private buckets (`cosmivo-recordings`, `cosmivo-knowledge`, `cosmivo-imports`) enforce `public = FALSE` and `storage.objects` RLS requiring UUID-prefixed keys (`<workspace_id>/<resource_id>/<filename>`) matching workspace membership.
+- Private object uploads and short-lived signed read URLs are brokered strictly server-side through FastAPI after verifying workspace membership (`apps/api/app/services/storage.py`, with offline HMAC fallback at `GET /v1/storage/signed` in `apps/api/app/routers/storage.py`).
+
+---
+
+## 4. Webhook, SSRF, Prompt Injection & Logging Controls
+
+- **Webhook Integrity & Replay Protection**: Instant-lead and telephony webhooks validate HMAC-SHA256 signatures and timestamp windows (`apps/api/app/core/security.py`). Duplicate requests with mismatched payloads fail with `409 IDEMPOTENCY_CONFLICT`.
+- **SSRF Guard**: Outbound integration/webhook URLs disallow localhost, loopback, link-local metadata IPs (`169.254.169.254`), and private RFC-1918 ranges.
+- **AI Engine Grounding & Tool Guardrails**: Retrieved knowledge is fenced as untrusted data (`engine/pipeline/prompt_guard.py`), and runtime tools validate against workspace-authorized allowlists (`engine/tools/registry.py`).
+- **PII Log Redaction (`apps/api/app/core/logging.py`)**: Phone numbers, email addresses, API key prefixes, and transcript payloads are scrubbed before structured logging.
+- **Append-Only Audit & Ledger Immutability**: PostgreSQL triggers (`cosmivo_prevent_mutation()`) prevent `UPDATE` / `DELETE` on `wallet_ledger`, `audit_logs`, `agent_versions`, `rate_snapshots`, and `usage_records`.

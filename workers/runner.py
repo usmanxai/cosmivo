@@ -5,8 +5,9 @@ import asyncio
 import app.db.session as db_session
 from app.core.config import get_settings
 from app.db.session import init_db
-from workers.dispatch.worker import claim_next_job, process_dispatch_job
+from workers.dispatcher.worker import claim_next_job, process_dispatch_job
 from workers.postprocess.worker import process_postprocess_job
+from workers.webhooks.worker import process_pending_outbox_events
 
 
 async def run_once() -> int:
@@ -25,6 +26,8 @@ async def run_once() -> int:
                 process_postprocess_job(db, job=job)
             else:
                 await process_dispatch_job(db, job=job, settings=settings)
+
+        processed += await process_pending_outbox_events(db)
     return processed
 
 

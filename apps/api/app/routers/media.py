@@ -10,16 +10,16 @@ import app.db.session as db_session
 from app.core.config import get_settings
 from app.core.logging import call_id_ctx, get_logger, tenant_id_ctx
 from app.core.security import sha256_hex
-from app.db.models import AgentVersion, Call, MediaSession, TranscriptSegment
+from app.db.models import AgentVersion, Call, CallMessage, CallTranscript, VoiceSession
 from app.services.call_state import run_postprocess_for_call, transition_call_status
-from app.services.knowledge import search_tenant_knowledge
+from app.services.knowledge import search_workspace_knowledge
 from engine.adapters.registry import build_provider_bundle
 from engine.pipeline.runtime import CosmivoVoiceRuntime
 
 router = APIRouter(tags=["Real-Time Browser Media"])
 logger = get_logger("media")
 
-_MAX_WS_PAYLOAD_BYTES = 262_144  # 256 KB bounded buffer (PRD Section 12)
+_MAX_WS_PAYLOAD_BYTES = 262_144
 
 
 @router.websocket("/media/{session_id}")
@@ -31,9 +31,9 @@ async def browser_media_gateway(
     """WS /v1/media/{session_id}: Single-use short-lived credential browser test gateway (FR-04)."""
     settings = get_settings()
     with db_session.SessionLocal() as db:
-        session = db.get(MediaSession, session_id)
+        session = db.get(VoiceSession, session_id)
         if not session:
-            await websocket.close(code=4404, reason="Media session not found")
+            await websocket.close(code=4404, reason="Voice session not found")
             return
         if session.session_type != "browser_test":
             await websocket.close(code=4403, reason="PSTN media streaming not permitted on this socket")
@@ -45,10 +45,10 @@ async def browser_media_gateway(
         if exp.tzinfo is None:
             exp = exp.replace(tzinfo=UTC)
         if datetime.now(UTC) >= exp:
-            await websocket.close(code=4401, reason="Media session token expired")
+            await websocket.close(code=4401, reason="Voice session token expired")
             return
         if not secrets.compare_digest(session.token_hash, sha256_hex(token)):
-            await websocket.close(code=4401, reason="Invalid media session token")
+            await websocket.close(code=4401, reason="Invalid voice session token")
             return
 
         call = db.get(Call, session.call_id)
@@ -62,11 +62,11 @@ async def browser_media_gateway(
         transition_call_status(call, "connected")
         db.commit()
 
-        tenant_id = session.tenant_id
+        workspace_id = session.workspace_id
         call_id = call.id
         agent_config = dict(version.config or {})
 
-    tenant_id_ctx.set(tenant_id)
+    tenant_id_ctx.set(workspace_id)
     call_id_ctx.set(call_id)
     await websocket.accept()
 
@@ -75,9 +75,9 @@ async def browser_media_gateway(
 
     def _retrieve(query: str) -> list[dict]:
         with db_session.SessionLocal() as rdb:
-            return search_tenant_knowledge(
+            return search_workspace_knowledge(
                 rdb,
-                tenant_id=tenant_id,
+                workspace_id=workspace_id,
                 query=query,
                 source_ids=list(agent_config.get("knowledge_source_ids") or []) or None,
                 top_k=3,
@@ -91,7 +91,7 @@ async def browser_media_gateway(
         stt=bundle.stt,
         llm=bundle.llm,
         tts=bundle.tts,
-        tenant_id=tenant_id,
+        tenant_id=workspace_id,
         call_id=call_id,
         agent_config=agent_config,
         knowledge_retriever=_retrieve,
@@ -104,8 +104,8 @@ async def browser_media_gateway(
 
     with db_session.SessionLocal() as db:
         db.add(
-            TranscriptSegment(
-                tenant_id=tenant_id,
+            CallTranscript(
+                workspace_id=workspace_id,
                 call_id=call_id,
                 seq=seq,
                 speaker="agent",
@@ -113,6 +113,16 @@ async def browser_media_gateway(
                 is_partial=False,
                 start_ms=0,
                 end_ms=400,
+            )
+        )
+        db.add(
+            CallMessage(
+                workspace_id=workspace_id,
+                call_id=call_id,
+                seq=seq,
+                role="agent",
+                content=opening_text,
+                meta_json={"event": "opening"},
             )
         )
         db.commit()
@@ -181,8 +191,8 @@ async def browser_media_gateway(
                 with db_session.SessionLocal() as db:
                     if turn.caller_text:
                         db.add(
-                            TranscriptSegment(
-                                tenant_id=tenant_id,
+                            CallTranscript(
+                                workspace_id=workspace_id,
                                 call_id=call_id,
                                 seq=seq,
                                 speaker="caller",
@@ -190,6 +200,16 @@ async def browser_media_gateway(
                                 is_partial=False,
                                 start_ms=seq * 1500,
                                 end_ms=seq * 1500 + 800,
+                            )
+                        )
+                        db.add(
+                            CallMessage(
+                                workspace_id=workspace_id,
+                                call_id=call_id,
+                                seq=seq,
+                                role="caller",
+                                content=turn.caller_text,
+                                meta_json={"turn_id": turn.turn_id},
                             )
                         )
                         await websocket.send_json(
@@ -205,8 +225,8 @@ async def browser_media_gateway(
 
                     if turn.delivered_text:
                         db.add(
-                            TranscriptSegment(
-                                tenant_id=tenant_id,
+                            CallTranscript(
+                                workspace_id=workspace_id,
                                 call_id=call_id,
                                 seq=seq,
                                 speaker="agent",
@@ -214,6 +234,16 @@ async def browser_media_gateway(
                                 is_partial=turn.interrupted,
                                 start_ms=seq * 1500,
                                 end_ms=seq * 1500 + 900,
+                            )
+                        )
+                        db.add(
+                            CallMessage(
+                                workspace_id=workspace_id,
+                                call_id=call_id,
+                                seq=seq,
+                                role="agent",
+                                content=turn.delivered_text,
+                                meta_json={"turn_id": turn.turn_id, "interrupted": turn.interrupted},
                             )
                         )
                         await websocket.send_json(
@@ -247,7 +277,7 @@ async def browser_media_gateway(
             call = db.get(Call, call_id)
             if call:
                 transition_call_status(call, "completed")
-                artifact = run_postprocess_for_call(
+                outcome = run_postprocess_for_call(
                     db,
                     call=call,
                     agent_config=agent_config,
@@ -260,11 +290,11 @@ async def browser_media_gateway(
                         {
                             "type": "session_ended",
                             "call_id": call.id,
-                            "disposition": artifact.disposition,
-                            "summary": artifact.summary,
-                            "extraction": artifact.extraction,
-                            "review_required": artifact.review_required,
-                            "review_reason": artifact.review_reason,
+                            "disposition": outcome.disposition,
+                            "summary": outcome.summary,
+                            "extraction": outcome.extraction,
+                            "review_required": outcome.review_required,
+                            "review_reason": outcome.review_reason,
                         }
                     )
                 except Exception:

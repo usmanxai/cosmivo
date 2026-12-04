@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import CosmivoError
-from app.db.models import CampaignContact, Consent, Contact, Job, Suppression
+from app.db.models import CampaignContact, Contact, ContactConsent, Job, SuppressionEntry
 from app.services.audit import record_audit_log
 
 _E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
@@ -59,7 +59,7 @@ def normalize_e164(raw_phone: str) -> str:
 def upsert_contact(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     phone: str,
     name: str = "",
     source: str = "manual",
@@ -67,7 +67,7 @@ def upsert_contact(
 ) -> Contact:
     phone_e164 = normalize_e164(phone)
     contact = db.scalar(
-        select(Contact).where(Contact.tenant_id == tenant_id, Contact.phone_e164 == phone_e164)
+        select(Contact).where(Contact.workspace_id == workspace_id, Contact.phone_e164 == phone_e164)
     )
     if contact:
         if name.strip():
@@ -78,7 +78,7 @@ def upsert_contact(
         return contact
 
     contact = Contact(
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         phone_e164=phone_e164,
         name=name.strip(),
         source=source.strip() or "manual",
@@ -92,21 +92,23 @@ def upsert_contact(
 def record_consent_evidence(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     actor_id: str,
     contact_id: str,
     purpose: str,
     status: str,
     evidence_ref: str,
-) -> Consent:
-    contact = db.scalar(select(Contact).where(Contact.id == contact_id, Contact.tenant_id == tenant_id))
+) -> ContactConsent:
+    contact = db.scalar(
+        select(Contact).where(Contact.id == contact_id, Contact.workspace_id == workspace_id)
+    )
     if not contact:
         raise CosmivoError(404, "CONTACT_NOT_FOUND", "Contact not found in workspace")
     if status not in {"granted", "revoked", "pending"}:
         raise CosmivoError(422, "INVALID_CONSENT_STATUS", "Consent status must be granted, revoked, or pending")
 
-    consent = Consent(
-        tenant_id=tenant_id,
+    consent = ContactConsent(
+        workspace_id=workspace_id,
         contact_id=contact.id,
         purpose=purpose.strip(),
         status=status,
@@ -117,10 +119,10 @@ def record_consent_evidence(
     db.add(consent)
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="consent.record",
-        resource_type="consent",
+        resource_type="contact_consent",
         resource_id=contact.id,
         metadata={"purpose": purpose, "status": status},
     )
@@ -129,21 +131,21 @@ def record_consent_evidence(
     return consent
 
 
-def has_valid_consent(db: Session, *, tenant_id: str, contact_id: str) -> bool:
+def has_valid_consent(db: Session, *, workspace_id: str, contact_id: str) -> bool:
     latest = db.scalar(
-        select(Consent)
-        .where(Consent.tenant_id == tenant_id, Consent.contact_id == contact_id)
-        .order_by(Consent.captured_at.desc(), Consent.created_at.desc())
+        select(ContactConsent)
+        .where(ContactConsent.workspace_id == workspace_id, ContactConsent.contact_id == contact_id)
+        .order_by(ContactConsent.captured_at.desc(), ContactConsent.created_at.desc())
     )
     return bool(latest and latest.status == "granted" and latest.revoked_at is None)
 
 
-def is_phone_suppressed(db: Session, *, tenant_id: str, phone_e164: str) -> bool:
+def is_phone_suppressed(db: Session, *, workspace_id: str, phone_e164: str) -> bool:
     row = db.scalar(
-        select(Suppression).where(
-            Suppression.tenant_id == tenant_id,
-            Suppression.phone_e164 == phone_e164,
-            Suppression.active.is_(True),
+        select(SuppressionEntry).where(
+            SuppressionEntry.workspace_id == workspace_id,
+            SuppressionEntry.phone_e164 == phone_e164,
+            SuppressionEntry.active.is_(True),
         )
     )
     return row is not None
@@ -152,27 +154,27 @@ def is_phone_suppressed(db: Session, *, tenant_id: str, phone_e164: str) -> bool
 def add_suppression(
     db: Session,
     *,
-    tenant_id: str,
+    workspace_id: str,
     actor_id: str,
     phone: str,
     reason: str,
     scope: str = "all_outbound",
-) -> tuple[Suppression, int]:
+) -> tuple[SuppressionEntry, int]:
     """FR-17: Centrally suppress number and immediately block future queued campaign/job calls."""
     phone_e164 = normalize_e164(phone)
     suppression = db.scalar(
-        select(Suppression).where(
-            Suppression.tenant_id == tenant_id,
-            Suppression.phone_e164 == phone_e164,
-            Suppression.scope == scope,
+        select(SuppressionEntry).where(
+            SuppressionEntry.workspace_id == workspace_id,
+            SuppressionEntry.phone_e164 == phone_e164,
+            SuppressionEntry.scope == scope,
         )
     )
     if suppression:
         suppression.active = True
         suppression.reason = reason.strip()
     else:
-        suppression = Suppression(
-            tenant_id=tenant_id,
+        suppression = SuppressionEntry(
+            workspace_id=workspace_id,
             phone_e164=phone_e164,
             scope=scope,
             reason=reason.strip(),
@@ -181,17 +183,16 @@ def add_suppression(
         db.add(suppression)
     db.flush()
 
-    # Revoke active consents for this contact and cancel queued campaign contacts/jobs
     cancelled_count = 0
     contact = db.scalar(
-        select(Contact).where(Contact.tenant_id == tenant_id, Contact.phone_e164 == phone_e164)
+        select(Contact).where(Contact.workspace_id == workspace_id, Contact.phone_e164 == phone_e164)
     )
     if contact:
         active_consents = db.scalars(
-            select(Consent).where(
-                Consent.tenant_id == tenant_id,
-                Consent.contact_id == contact.id,
-                Consent.status == "granted",
+            select(ContactConsent).where(
+                ContactConsent.workspace_id == workspace_id,
+                ContactConsent.contact_id == contact.id,
+                ContactConsent.status == "granted",
             )
         ).all()
         for c in active_consents:
@@ -200,7 +201,7 @@ def add_suppression(
 
         queued_cc = db.scalars(
             select(CampaignContact).where(
-                CampaignContact.tenant_id == tenant_id,
+                CampaignContact.workspace_id == workspace_id,
                 CampaignContact.contact_id == contact.id,
                 CampaignContact.state.in_(["pending", "queued", "retry_scheduled"]),
             )
@@ -211,7 +212,7 @@ def add_suppression(
             cancelled_count += 1
 
         queued_jobs = db.scalars(
-            select(Job).where(Job.tenant_id == tenant_id, Job.status == "queued")
+            select(Job).where(Job.workspace_id == workspace_id, Job.status == "queued")
         ).all()
         for job in queued_jobs:
             jpayload = job.payload or {}
@@ -221,10 +222,10 @@ def add_suppression(
 
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="suppression.activate",
-        resource_type="suppression",
+        resource_type="suppression_entry",
         resource_id=suppression.id,
         metadata={"scope": scope, "reason": reason.strip(), "cancelled_queued": cancelled_count},
     )

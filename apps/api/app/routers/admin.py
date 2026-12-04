@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.core.deps import AuthContext, require_platform_admin
 from app.core.errors import CosmivoError
-from app.db.models import AuditLog, Job, Tenant, Wallet
+from app.db.models import AuditLog, Job, Wallet, Workspace
 from app.db.session import get_db
 from app.services.audit import record_audit_log
 from app.services.billing import grant_credits
@@ -24,96 +24,100 @@ class WalletAdjustmentRequest(BaseModel):
     idempotency_key: str | None = None
 
 
-class SuspendTenantRequest(BaseModel):
+class SuspendWorkspaceRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=300)
 
 
+@router.get("/workspaces")
 @router.get("/tenants")
-def admin_list_tenants(
+def admin_list_workspaces(
     _: AuthContext = Depends(require_platform_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    tenants = db.scalars(select(Tenant).order_by(Tenant.created_at.desc())).all()
-    wallets = {w.tenant_id: w for w in db.scalars(select(Wallet)).all()}
+    workspaces = db.scalars(select(Workspace).order_by(Workspace.created_at.desc())).all()
+    wallets = {w.workspace_id: w for w in db.scalars(select(Wallet)).all()}
     items = [
         {
-            "id": t.id,
-            "name": t.name,
-            "status": t.status,
-            "timezone": t.timezone,
-            "settings": t.settings or {},
-            "available_paise": wallets[t.id].available_paise if t.id in wallets else 0,
-            "reserved_paise": wallets[t.id].reserved_paise if t.id in wallets else 0,
-            "created_at": t.created_at.isoformat(),
+            "id": ws.id,
+            "name": ws.name,
+            "status": ws.status,
+            "timezone": ws.timezone,
+            "settings": ws.settings or {},
+            "available_paise": wallets[ws.id].available_paise if ws.id in wallets else 0,
+            "reserved_paise": wallets[ws.id].reserved_paise if ws.id in wallets else 0,
+            "created_at": ws.created_at.isoformat(),
         }
-        for t in tenants
+        for ws in workspaces
     ]
     return {"items": items, "total": len(items)}
 
 
-@router.post("/tenants/{tenant_id}/suspend")
-def suspend_tenant(
-    tenant_id: str,
-    body: SuspendTenantRequest,
+@router.post("/workspaces/{workspace_id}/suspend")
+@router.post("/tenants/{workspace_id}/suspend")
+def suspend_workspace(
+    workspace_id: str,
+    body: SuspendWorkspaceRequest,
     admin: AuthContext = Depends(require_platform_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    tenant = db.get(Tenant, tenant_id)
-    if not tenant:
-        raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Tenant not found")
-    tenant.status = "suspended"
+    workspace = db.get(Workspace, workspace_id)
+    if not workspace:
+        raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Workspace not found")
+    workspace.status = "suspended"
     record_audit_log(
         db,
-        tenant_id=tenant.id,
+        workspace_id=workspace.id,
         actor_id=admin.user_id,
-        action="admin.tenant_suspend",
-        resource_type="tenant",
-        resource_id=tenant.id,
+        action="admin.workspace_suspend",
+        resource_type="workspace",
+        resource_id=workspace.id,
         metadata={"reason": body.reason},
     )
     db.commit()
-    return {"id": tenant.id, "status": tenant.status}
+    return {"id": workspace.id, "status": workspace.status}
 
 
-@router.post("/tenants/{tenant_id}/unsuspend")
-def unsuspend_tenant(
-    tenant_id: str,
+@router.post("/workspaces/{workspace_id}/unsuspend")
+@router.post("/tenants/{workspace_id}/unsuspend")
+def unsuspend_workspace(
+    workspace_id: str,
     admin: AuthContext = Depends(require_platform_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    tenant = db.get(Tenant, tenant_id)
-    if not tenant:
-        raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Tenant not found")
-    tenant.status = "active"
+    workspace = db.get(Workspace, workspace_id)
+    if not workspace:
+        raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Workspace not found")
+    workspace.status = "active"
     record_audit_log(
         db,
-        tenant_id=tenant.id,
+        workspace_id=workspace.id,
         actor_id=admin.user_id,
-        action="admin.tenant_unsuspend",
-        resource_type="tenant",
-        resource_id=tenant.id,
+        action="admin.workspace_unsuspend",
+        resource_type="workspace",
+        resource_id=workspace.id,
         metadata={},
     )
     db.commit()
-    return {"id": tenant.id, "status": tenant.status}
+    return {"id": workspace.id, "status": workspace.status}
 
 
-@router.post("/tenants/{tenant_id}/wallet-adjustments", status_code=201)
+@router.post("/workspaces/{workspace_id}/wallet-adjustments", status_code=201)
+@router.post("/tenants/{workspace_id}/wallet-adjustments", status_code=201)
 def manual_credit_grant(
-    tenant_id: str,
+    workspace_id: str,
     body: WalletAdjustmentRequest,
     admin: AuthContext = Depends(require_platform_admin),
     db: Session = Depends(get_db),
 ) -> dict:
     """FR-30: Manual verified credit grant creating immutable ledger entry & audit log."""
-    tenant = db.get(Tenant, tenant_id)
-    if not tenant:
-        raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Tenant not found")
+    workspace = db.get(Workspace, workspace_id)
+    if not workspace:
+        raise CosmivoError(404, "WORKSPACE_NOT_FOUND", "Workspace not found")
 
     idem = (body.idempotency_key or "").strip() or f"admin_grant:{uuid4().hex}"
     entry = grant_credits(
         db,
-        tenant_id=tenant.id,
+        workspace_id=workspace.id,
         actor_id=admin.user_id,
         amount_paise=body.amount_paise,
         idempotency_key=idem,
@@ -123,7 +127,7 @@ def manual_credit_grant(
     wallet = db.get(Wallet, entry.wallet_id)
     return {
         "ledger_entry_id": entry.id,
-        "tenant_id": tenant.id,
+        "workspace_id": workspace.id,
         "amount_paise": entry.amount_paise,
         "available_paise": wallet.available_paise if wallet else 0,
         "reference": entry.reference,
@@ -136,6 +140,13 @@ def provider_health(
     settings: Settings = Depends(get_settings),
 ) -> dict:
     return {
+        "auth": {
+            "mode": settings.cosmivo_auth_mode,
+            "supabase_configured": bool(settings.supabase_url and settings.supabase_anon_key),
+        },
+        "storage": {
+            "mode": settings.effective_storage_mode,
+        },
         "stt": {
             "configured": settings.cosmivo_stt_provider,
             "has_credentials": bool(settings.sarvam_api_key or settings.deepgram_api_key),
@@ -167,7 +178,7 @@ def admin_list_jobs(
         "items": [
             {
                 "id": j.id,
-                "tenant_id": j.tenant_id,
+                "workspace_id": j.workspace_id,
                 "kind": j.kind,
                 "status": j.status,
                 "attempts": j.attempts,
@@ -191,7 +202,7 @@ def admin_audit_logs(
         "items": [
             {
                 "id": a.id,
-                "tenant_id": a.tenant_id,
+                "workspace_id": a.workspace_id,
                 "actor_id": a.actor_id,
                 "action": a.action,
                 "resource_type": a.resource_type,

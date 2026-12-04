@@ -20,10 +20,21 @@ class ToolExecutionResult:
 
 
 class ToolExecutionGuard:
-    """Enforces PRD Section 08 tool allowlist, typed args, tenant scope, and idempotency."""
+    """Enforces PRD Section 08 tool allowlist, typed args, workspace scope, and idempotency."""
 
-    def __init__(self, *, tenant_id: str, call_id: str, action_permissions: list[str]) -> None:
-        self.tenant_id = tenant_id
+    def __init__(
+        self,
+        *,
+        workspace_id: str | None = None,
+        tenant_id: str | None = None,
+        call_id: str,
+        action_permissions: list[str],
+    ) -> None:
+        resolved_workspace = workspace_id or tenant_id
+        if not resolved_workspace:
+            raise ValueError("workspace_id is required")
+        self.workspace_id = resolved_workspace
+        self.tenant_id = resolved_workspace
         self.call_id = call_id
         self.allowed_actions = set(action_permissions)
         self._executed_keys: dict[str, ToolExecutionResult] = {}

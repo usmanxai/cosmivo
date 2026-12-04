@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import CosmivoError
-from app.db.models import Agent, AgentVersion, KnowledgeSource, Voice
+from app.db.models import Agent, AgentKnowledgeSource, AgentVersion, KnowledgeSource, Voice
 from app.services.audit import record_audit_log
 
 ALLOWED_LOCALES = {"en-IN", "hi-IN", "te-IN"}
@@ -98,14 +98,16 @@ def validate_voice_locale_pair(db: Session, locale: str, voice_id: str) -> Voice
     return voice
 
 
-def validate_tenant_knowledge_refs(db: Session, tenant_id: str, source_ids: list[str]) -> list[str]:
+def validate_workspace_knowledge_refs(
+    db: Session, workspace_id: str, source_ids: list[str]
+) -> list[str]:
     if not source_ids:
         return []
     deduped = list(dict.fromkeys(source_ids))
     found_ids = set(
         db.scalars(
             select(KnowledgeSource.id).where(
-                KnowledgeSource.tenant_id == tenant_id,
+                KnowledgeSource.workspace_id == workspace_id,
                 KnowledgeSource.id.in_(deduped),
             )
         ).all()
@@ -120,9 +122,41 @@ def validate_tenant_knowledge_refs(db: Session, tenant_id: str, source_ids: list
     return deduped
 
 
+def _sync_agent_knowledge_links(
+    db: Session,
+    *,
+    workspace_id: str,
+    agent_id: str,
+    source_ids: list[str],
+) -> None:
+    existing = db.scalars(
+        select(AgentKnowledgeSource).where(
+            AgentKnowledgeSource.workspace_id == workspace_id,
+            AgentKnowledgeSource.agent_id == agent_id,
+        )
+    ).all()
+    desired = set(source_ids)
+    kept: set[str] = set()
+    for link in existing:
+        if link.source_id not in desired:
+            db.delete(link)
+        else:
+            kept.add(link.source_id)
+    for sid in source_ids:
+        if sid not in kept:
+            db.add(
+                AgentKnowledgeSource(
+                    workspace_id=workspace_id,
+                    agent_id=agent_id,
+                    source_id=sid,
+                )
+            )
+
+
 def serialize_version(v: AgentVersion) -> dict[str, Any]:
     return {
         "id": v.id,
+        "workspace_id": v.workspace_id,
         "agent_id": v.agent_id,
         "version": v.version,
         "config": v.config,
@@ -137,12 +171,12 @@ def serialize_agent(db: Session, agent: Agent) -> dict[str, Any]:
         published = db.scalar(
             select(AgentVersion).where(
                 AgentVersion.id == agent.published_version_id,
-                AgentVersion.tenant_id == agent.tenant_id,
+                AgentVersion.workspace_id == agent.workspace_id,
             )
         )
     return {
         "id": agent.id,
-        "tenant_id": agent.tenant_id,
+        "workspace_id": agent.workspace_id,
         "name": agent.name,
         "status": agent.status,
         "published_version_id": agent.published_version_id,
@@ -153,13 +187,13 @@ def serialize_agent(db: Session, agent: Agent) -> dict[str, Any]:
     }
 
 
-def create_agent(db: Session, tenant_id: str, actor_id: str, config: AgentConfigModel) -> Agent:
+def create_agent(db: Session, workspace_id: str, actor_id: str, config: AgentConfigModel) -> Agent:
     validate_voice_locale_pair(db, config.locale, config.voice_id)
-    config.knowledge_source_ids = validate_tenant_knowledge_refs(
-        db, tenant_id, config.knowledge_source_ids
+    config.knowledge_source_ids = validate_workspace_knowledge_refs(
+        db, workspace_id, config.knowledge_source_ids
     )
     agent = Agent(
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         name=config.name.strip(),
         status="draft",
         published_version_id=None,
@@ -167,9 +201,15 @@ def create_agent(db: Session, tenant_id: str, actor_id: str, config: AgentConfig
     )
     db.add(agent)
     db.flush()
+    _sync_agent_knowledge_links(
+        db,
+        workspace_id=workspace_id,
+        agent_id=agent.id,
+        source_ids=config.knowledge_source_ids,
+    )
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="agent.create",
         resource_type="agent",
@@ -183,12 +223,12 @@ def create_agent(db: Session, tenant_id: str, actor_id: str, config: AgentConfig
 
 def update_agent_draft(
     db: Session,
-    tenant_id: str,
+    workspace_id: str,
     actor_id: str,
     agent_id: str,
     patch: dict[str, Any],
 ) -> Agent:
-    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id))
+    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.workspace_id == workspace_id))
     if not agent:
         raise CosmivoError(404, "AGENT_NOT_FOUND", "AI Employee not found")
     if agent.status == "archived":
@@ -197,15 +237,21 @@ def update_agent_draft(
     merged = {**(agent.draft_config or {}), **patch}
     validated = AgentConfigModel.model_validate(merged)
     validate_voice_locale_pair(db, validated.locale, validated.voice_id)
-    validated.knowledge_source_ids = validate_tenant_knowledge_refs(
-        db, tenant_id, validated.knowledge_source_ids
+    validated.knowledge_source_ids = validate_workspace_knowledge_refs(
+        db, workspace_id, validated.knowledge_source_ids
     )
 
     agent.name = validated.name.strip()
     agent.draft_config = validated.model_dump()
+    _sync_agent_knowledge_links(
+        db,
+        workspace_id=workspace_id,
+        agent_id=agent.id,
+        source_ids=validated.knowledge_source_ids,
+    )
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="agent.draft_update",
         resource_type="agent",
@@ -217,8 +263,8 @@ def update_agent_draft(
     return agent
 
 
-def publish_agent(db: Session, tenant_id: str, actor_id: str, agent_id: str) -> AgentVersion:
-    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id))
+def publish_agent(db: Session, workspace_id: str, actor_id: str, agent_id: str) -> AgentVersion:
+    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.workspace_id == workspace_id))
     if not agent:
         raise CosmivoError(404, "AGENT_NOT_FOUND", "AI Employee not found")
     if agent.status == "archived":
@@ -226,20 +272,20 @@ def publish_agent(db: Session, tenant_id: str, actor_id: str, agent_id: str) -> 
 
     validated = AgentConfigModel.model_validate(agent.draft_config)
     validate_voice_locale_pair(db, validated.locale, validated.voice_id)
-    validated.knowledge_source_ids = validate_tenant_knowledge_refs(
-        db, tenant_id, validated.knowledge_source_ids
+    validated.knowledge_source_ids = validate_workspace_knowledge_refs(
+        db, workspace_id, validated.knowledge_source_ids
     )
 
     config_dict = validated.model_dump()
     max_ver = db.scalar(
         select(func.max(AgentVersion.version)).where(
             AgentVersion.agent_id == agent.id,
-            AgentVersion.tenant_id == tenant_id,
+            AgentVersion.workspace_id == workspace_id,
         )
     )
     next_version = (max_ver or 0) + 1
     version_row = AgentVersion(
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         agent_id=agent.id,
         version=next_version,
         config=config_dict,
@@ -252,7 +298,7 @@ def publish_agent(db: Session, tenant_id: str, actor_id: str, agent_id: str) -> 
     agent.status = "published"
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="agent.publish",
         resource_type="agent_version",
@@ -265,17 +311,17 @@ def publish_agent(db: Session, tenant_id: str, actor_id: str, agent_id: str) -> 
 
 
 def rollback_agent(
-    db: Session, tenant_id: str, actor_id: str, agent_id: str, target_version_id: str
+    db: Session, workspace_id: str, actor_id: str, agent_id: str, target_version_id: str
 ) -> AgentVersion:
     """FR-03: Rollback creates a NEW immutable publication rather than mutating history."""
-    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id))
+    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.workspace_id == workspace_id))
     if not agent:
         raise CosmivoError(404, "AGENT_NOT_FOUND", "AI Employee not found")
     target = db.scalar(
         select(AgentVersion).where(
             AgentVersion.id == target_version_id,
             AgentVersion.agent_id == agent_id,
-            AgentVersion.tenant_id == tenant_id,
+            AgentVersion.workspace_id == workspace_id,
         )
     )
     if not target:
@@ -285,17 +331,17 @@ def rollback_agent(
     agent.name = str(target.config.get("name", agent.name))
     agent.status = "published"
     db.flush()
-    return publish_agent(db, tenant_id, actor_id, agent_id)
+    return publish_agent(db, workspace_id, actor_id, agent_id)
 
 
-def archive_agent(db: Session, tenant_id: str, actor_id: str, agent_id: str) -> Agent:
-    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id))
+def archive_agent(db: Session, workspace_id: str, actor_id: str, agent_id: str) -> Agent:
+    agent = db.scalar(select(Agent).where(Agent.id == agent_id, Agent.workspace_id == workspace_id))
     if not agent:
         raise CosmivoError(404, "AGENT_NOT_FOUND", "AI Employee not found")
     agent.status = "archived"
     record_audit_log(
         db,
-        tenant_id=tenant_id,
+        workspace_id=workspace_id,
         actor_id=actor_id,
         action="agent.archive",
         resource_type="agent",

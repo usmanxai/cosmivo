@@ -17,6 +17,7 @@ import {
 } from '@/components/ui/primitives';
 import { ApiClientError, apiFetch, formatPaiseToInr } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
+import { subscribeWorkspaceTableRealtime } from '@/lib/supabase';
 
 interface CampaignDetail {
   id: string;
@@ -68,6 +69,18 @@ export default function CampaignDetailPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!activeWorkspace?.id || !params.id) return;
+    return subscribeWorkspaceTableRealtime({
+      channelName: `campaign-status-${params.id}`,
+      table: 'campaigns',
+      filter: `id=eq.${params.id}`,
+      onChange: () => {
+        void load();
+      },
+    });
+  }, [activeWorkspace?.id, params.id, load]);
 
   async function runAction(action: 'start' | 'pause' | 'resume' | 'cancel') {
     if (!token || !activeWorkspace || !campaign) return;
