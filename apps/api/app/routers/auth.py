@@ -74,9 +74,14 @@ def _serialize_profile(profile: Profile) -> dict:
 @router.get("/config")
 def auth_client_config(settings: Settings = Depends(get_settings)) -> dict:
     """Expose public non-secret Supabase Auth config (never exposes service role key)."""
+    url = settings.supabase_url.strip()
+    anon_key = settings.supabase_anon_key.strip()
+    supabase_configured = bool(url and anon_key and not anon_key.startswith("sb_secret_"))
     return {
         "auth_mode": settings.cosmivo_auth_mode,
-        "supabase_configured": bool(settings.supabase_url and settings.supabase_anon_key),
+        "supabase_configured": supabase_configured,
+        "supabase_url": url if supabase_configured else "",
+        "supabase_anon_key": anon_key if supabase_configured else "",
     }
 
 

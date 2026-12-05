@@ -11,7 +11,7 @@ import {
 } from 'react';
 import type { Workspace } from '@cosmivo/types';
 import { apiFetch } from '@/lib/api';
-import { getSupabaseClient } from '@/lib/supabase';
+import { ensureSupabaseClient, getSupabaseClient } from '@/lib/supabase';
 
 export interface AuthUser {
   id: string;
@@ -87,48 +87,56 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    const supabase = getSupabaseClient();
-    if (supabase) {
-      let active = true;
-      supabase.auth.getSession().then(({ data }) => {
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+
+    async function initAuth() {
+      const supabase = getSupabaseClient() ?? (await ensureSupabaseClient());
+      if (!active) return;
+
+      if (supabase) {
+        const { data } = await supabase.auth.getSession();
         if (!active) return;
         const accessToken = data.session?.access_token ?? null;
         if (!accessToken) {
           setLoading(false);
-          return;
+        } else {
+          setToken(accessToken);
+          await refreshMeWithToken(accessToken);
         }
-        setToken(accessToken);
-        void refreshMeWithToken(accessToken);
-      });
 
-      const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
-        const nextToken = session?.access_token ?? null;
-        if (!nextToken) {
-          setToken(null);
-          setUser(null);
-          setWorkspaces([]);
-          setActiveWorkspaceIdState(null);
-          setLoading(false);
-          return;
-        }
-        setToken(nextToken);
-        void refreshMeWithToken(nextToken);
-      });
+        const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+          const nextToken = session?.access_token ?? null;
+          if (!nextToken) {
+            setToken(null);
+            setUser(null);
+            setWorkspaces([]);
+            setActiveWorkspaceIdState(null);
+            setLoading(false);
+            return;
+          }
+          setToken(nextToken);
+          void refreshMeWithToken(nextToken);
+        });
+        unsubscribe = () => sub.subscription.unsubscribe();
+        return;
+      }
 
-      return () => {
-        active = false;
-        sub.subscription.unsubscribe();
-      };
+      const storedToken =
+        typeof window !== 'undefined' ? window.localStorage.getItem(TOKEN_KEY) : null;
+      if (!storedToken) {
+        setLoading(false);
+        return;
+      }
+      setToken(storedToken);
+      await refreshMeWithToken(storedToken);
     }
 
-    const storedToken =
-      typeof window !== 'undefined' ? window.localStorage.getItem(TOKEN_KEY) : null;
-    if (!storedToken) {
-      setLoading(false);
-      return;
-    }
-    setToken(storedToken);
-    void refreshMeWithToken(storedToken);
+    void initAuth();
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, [refreshMeWithToken]);
 
   const setSession = useCallback(

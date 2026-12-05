@@ -8,7 +8,7 @@ import { BrandLogo } from '@/components/BrandLogo';
 import { Card, LoadingState, StatusFeedback } from '@/components/ui/primitives';
 import { ApiClientError, apiFetch } from '@/lib/api';
 import { useAuth, type AuthUser } from '@/lib/auth-context';
-import { getSupabaseClient } from '@/lib/supabase';
+import { ensureSupabaseClient, getSupabaseClient } from '@/lib/supabase';
 
 export default function AuthCallbackPage() {
   const router = useRouter();
@@ -19,7 +19,7 @@ export default function AuthCallbackPage() {
     let active = true;
 
     async function completeCallback() {
-      const supabase = getSupabaseClient();
+      const supabase = getSupabaseClient() ?? (await ensureSupabaseClient());
       if (!supabase) {
         if (active) {
           setError('Supabase Auth is not configured in NEXT_PUBLIC_SUPABASE_URL / ANON_KEY.');

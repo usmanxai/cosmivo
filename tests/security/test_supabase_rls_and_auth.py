@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from app.core.config import Settings, get_settings
 from app.core.errors import CosmivoError
+from app.main import create_app
 from app.services.storage import sign_private_object_url, store_private_object
 from tests.conftest import (
     TEST_SUPABASE_JWT_SECRET,
@@ -163,3 +164,41 @@ def test_supabase_migrations_enforce_rls_and_exclude_passwords() -> None:
     assert "cosmivo-recordings" in storage_sql
     assert "supabase_realtime" in storage_sql
     assert TEST_SUPABASE_JWT_SECRET != ""
+
+
+def test_auth_config_exposes_only_public_anon_key() -> None:
+    app = create_app()
+    try:
+        app.dependency_overrides[get_settings] = lambda: Settings(
+            cosmivo_env="test",
+            cosmivo_auth_mode="supabase",
+            supabase_url="https://demo.supabase.co",
+            supabase_anon_key="sb_publishable_demo_key",
+            supabase_service_role_key="sb_secret_do_not_leak",
+            cosmivo_jwt_secret="x" * 40,
+        )
+        with TestClient(app) as tc:
+            res = tc.get("/v1/auth/config")
+            assert res.status_code == 200
+            body = res.json()
+            assert body["supabase_configured"] is True
+            assert body["supabase_url"] == "https://demo.supabase.co"
+            assert body["supabase_anon_key"] == "sb_publishable_demo_key"
+            assert "sb_secret_do_not_leak" not in res.text
+
+        app.dependency_overrides[get_settings] = lambda: Settings(
+            cosmivo_env="test",
+            cosmivo_auth_mode="supabase",
+            supabase_url="https://demo.supabase.co",
+            supabase_anon_key="sb_secret_misplaced",
+            cosmivo_jwt_secret="x" * 40,
+        )
+        with TestClient(app) as tc:
+            res = tc.get("/v1/auth/config")
+            assert res.status_code == 200
+            body = res.json()
+            assert body["supabase_configured"] is False
+            assert body["supabase_url"] == ""
+            assert body["supabase_anon_key"] == ""
+    finally:
+        app.dependency_overrides.clear()

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import type { Workspace } from '@cosmivo/types';
@@ -8,7 +8,12 @@ import { BrandLogo } from '@/components/BrandLogo';
 import { Button, Card, StatusFeedback } from '@/components/ui/primitives';
 import { ApiClientError, apiFetch } from '@/lib/api';
 import { useAuth, type AuthUser } from '@/lib/auth-context';
-import { getSupabaseClient, isSupabaseClientConfigured } from '@/lib/supabase';
+import {
+  ensureSupabaseClient,
+  getMissingSupabaseMessage,
+  getSupabaseClient,
+  isSupabaseClientConfigured,
+} from '@/lib/supabase';
 
 export default function SignupPage() {
   const router = useRouter();
@@ -21,7 +26,31 @@ export default function SignupPage() {
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [awaitingConfirm, setAwaitingConfirm] = useState(false);
-  const supabaseEnabled = isSupabaseClientConfigured();
+  const [supabaseEnabled, setSupabaseEnabled] = useState<boolean>(() => isSupabaseClientConfigured());
+  const [configChecked, setConfigChecked] = useState<boolean>(() => isSupabaseClientConfigured());
+  const [missingConfigMessage, setMissingConfigMessage] = useState<string>('');
+
+  useEffect(() => {
+    if (isSupabaseClientConfigured()) {
+      setSupabaseEnabled(true);
+      setConfigChecked(true);
+      return;
+    }
+
+    let active = true;
+    void ensureSupabaseClient().then((client) => {
+      if (!active) return;
+      if (client) {
+        setSupabaseEnabled(true);
+      } else {
+        setMissingConfigMessage(getMissingSupabaseMessage());
+      }
+      setConfigChecked(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -33,7 +62,7 @@ export default function SignupPage() {
     }
     setLoading(true);
     try {
-      const supabase = getSupabaseClient();
+      const supabase = getSupabaseClient() ?? (await ensureSupabaseClient());
       if (supabase) {
         const redirectTo =
           typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : undefined;
@@ -95,7 +124,7 @@ export default function SignupPage() {
   }
 
   async function handleResend() {
-    const supabase = getSupabaseClient();
+    const supabase = getSupabaseClient() ?? (await ensureSupabaseClient());
     if (!supabase || !email) return;
     setResending(true);
     setError(null);
@@ -132,11 +161,8 @@ export default function SignupPage() {
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
             <StatusFeedback type="error" message={error} />
             <StatusFeedback type="success" message={info} />
-            {!supabaseEnabled ? (
-              <StatusFeedback
-                type="info"
-                message="Supabase client keys (NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY) are not set yet in apps/web/.env.local."
-              />
+            {configChecked && !supabaseEnabled && missingConfigMessage ? (
+              <StatusFeedback type="info" message={missingConfigMessage} />
             ) : null}
 
             <div>

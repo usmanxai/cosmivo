@@ -8,7 +8,12 @@ import { BrandLogo } from '@/components/BrandLogo';
 import { Button, Card, StatusFeedback } from '@/components/ui/primitives';
 import { ApiClientError, apiFetch } from '@/lib/api';
 import { useAuth, type AuthUser } from '@/lib/auth-context';
-import { getSupabaseClient, isSupabaseClientConfigured } from '@/lib/supabase';
+import {
+  ensureSupabaseClient,
+  getMissingSupabaseMessage,
+  getSupabaseClient,
+  isSupabaseClientConfigured,
+} from '@/lib/supabase';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -20,14 +25,37 @@ export default function LoginPage() {
   const [needsVerify, setNeedsVerify] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
-  const supabaseEnabled = isSupabaseClientConfigured();
+  const [supabaseEnabled, setSupabaseEnabled] = useState<boolean>(() => isSupabaseClientConfigured());
+  const [configChecked, setConfigChecked] = useState<boolean>(() => isSupabaseClientConfigured());
+  const [missingConfigMessage, setMissingConfigMessage] = useState<string>('');
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('verified') === '1') {
-      setInfo('Email verified. Sign in to continue into your workspace.');
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('verified') === '1') {
+        setInfo('Email verified. Sign in to continue into your workspace.');
+      }
     }
+
+    if (isSupabaseClientConfigured()) {
+      setSupabaseEnabled(true);
+      setConfigChecked(true);
+      return;
+    }
+
+    let active = true;
+    void ensureSupabaseClient().then((client) => {
+      if (!active) return;
+      if (client) {
+        setSupabaseEnabled(true);
+      } else {
+        setMissingConfigMessage(getMissingSupabaseMessage());
+      }
+      setConfigChecked(true);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   async function handleSubmit(e: FormEvent) {
@@ -37,7 +65,7 @@ export default function LoginPage() {
     setNeedsVerify(false);
     setLoading(true);
     try {
-      const supabase = getSupabaseClient();
+      const supabase = getSupabaseClient() ?? (await ensureSupabaseClient());
       if (supabase) {
         const { data, error: supaErr } = await supabase.auth.signInWithPassword({
           email,
@@ -90,7 +118,7 @@ export default function LoginPage() {
   }
 
   async function handleResendVerification() {
-    const supabase = getSupabaseClient();
+    const supabase = getSupabaseClient() ?? (await ensureSupabaseClient());
     if (!supabase || !email) return;
     setResending(true);
     setError(null);
@@ -113,7 +141,7 @@ export default function LoginPage() {
   }
 
   async function handleResetPassword() {
-    const supabase = getSupabaseClient();
+    const supabase = getSupabaseClient() ?? (await ensureSupabaseClient());
     if (!supabase) return;
     if (!email.trim()) {
       setError('Enter your work email above first to receive a password reset link.');
@@ -147,11 +175,8 @@ export default function LoginPage() {
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
             <StatusFeedback type="error" message={error} />
             <StatusFeedback type="success" message={info} />
-            {!supabaseEnabled ? (
-              <StatusFeedback
-                type="info"
-                message="Supabase client keys (NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY) are not set yet in apps/web/.env.local."
-              />
+            {configChecked && !supabaseEnabled && missingConfigMessage ? (
+              <StatusFeedback type="info" message={missingConfigMessage} />
             ) : null}
 
             <div>
