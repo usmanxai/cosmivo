@@ -6,7 +6,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from fastapi import Depends, Header, Request
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -14,7 +15,7 @@ from app.core.errors import CosmivoError
 from app.core.logging import tenant_id_ctx
 from app.core.security import decode_access_token, rate_limiter, sha256_hex
 from app.core.supabase import verify_supabase_access_token
-from app.db.models import ApiKey, Profile, Workspace, WorkspaceMember
+from app.db.models import ApiKey, ImportBatch, Profile, RateSnapshot, Workspace, WorkspaceMember
 from app.db.session import get_db
 
 
@@ -51,22 +52,30 @@ def _extract_bearer_token(authorization: str | None) -> str:
     return token
 
 
-def sync_profile(
+def _ensure_postgres_auth_user_shim(
     db: Session,
     *,
     user_id: str,
     email: str,
     full_name: str,
     email_verified: bool,
-    mfa_enabled: bool,
     settings: Settings,
-) -> Profile:
-    """Ensure authenticated Supabase Auth user has a corresponding profile row (no password stored)."""
-    is_admin = email in settings.platform_admin_email_set
-    profile = db.get(Profile, user_id)
-    if profile is None:
-        # Handle SQLite/local test Postgres compatibility when auth.users FK exists in Postgres
-        if db.bind and db.bind.dialect.name == "postgresql":
+) -> None:
+    """Create auth.users shim row only in local/test standalone Postgres when absent."""
+    if not db.bind or db.bind.dialect.name != "postgresql":
+        return
+    try:
+        exists = db.execute(text("SELECT 1 FROM auth.users WHERE id = :id"), {"id": user_id}).first()
+        if exists is not None:
+            return
+    except SQLAlchemyError:
+        db.rollback()
+        return
+
+    if settings.cosmivo_env not in {"development", "test"}:
+        return
+    try:
+        with db.begin_nested():
             db.execute(
                 text(
                     """
@@ -82,12 +91,83 @@ def sync_profile(
                     "confirmed_at": datetime.now(UTC) if email_verified else None,
                 },
             )
-            profile = db.get(Profile, user_id)
+    except SQLAlchemyError:
+        pass
+
+
+def sync_profile(
+    db: Session,
+    *,
+    user_id: str,
+    email: str,
+    full_name: str,
+    email_verified: bool,
+    mfa_enabled: bool,
+    settings: Settings,
+) -> Profile:
+    """Ensure authenticated Supabase Auth user has a corresponding profile row (no password stored)."""
+    normalized_email = email.strip().lower()
+    is_admin = normalized_email in settings.platform_admin_email_set
+    profile = db.get(Profile, user_id)
 
     if profile is None:
+        _ensure_postgres_auth_user_shim(
+            db,
+            user_id=user_id,
+            email=normalized_email,
+            full_name=full_name,
+            email_verified=email_verified,
+            settings=settings,
+        )
+        profile = db.get(Profile, user_id)
+
+    if profile is None:
+        existing_by_email = (
+            db.scalar(select(Profile).where(Profile.email == normalized_email)) if normalized_email else None
+        )
+        if existing_by_email is not None and existing_by_email.id != user_id:
+            if not email_verified:
+                raise CosmivoError(409, "EMAIL_ALREADY_REGISTERED", "An account with this email already exists")
+            stale_id = existing_by_email.id
+            preserved_name = full_name or existing_by_email.full_name
+            preserved_admin = is_admin or existing_by_email.is_platform_admin
+            preserved_mfa = mfa_enabled or existing_by_email.mfa_enabled
+            existing_by_email.email = f"migrated+{stale_id}@cosmivo.invalid"
+            db.flush()
+
+            profile = Profile(
+                id=user_id,
+                email=normalized_email,
+                full_name=preserved_name,
+                email_verified=True,
+                email_verified_at=existing_by_email.email_verified_at or datetime.now(UTC),
+                is_platform_admin=preserved_admin,
+                mfa_enabled=preserved_mfa or (preserved_admin and settings.cosmivo_env in {"development", "test"}),
+            )
+            db.add(profile)
+            db.flush()
+
+            existing_ws_ids = {
+                m.workspace_id
+                for m in db.scalars(select(WorkspaceMember).where(WorkspaceMember.user_id == user_id)).all()
+            }
+            for member in db.scalars(select(WorkspaceMember).where(WorkspaceMember.user_id == stale_id)).all():
+                if member.workspace_id in existing_ws_ids:
+                    db.delete(member)
+                else:
+                    member.user_id = user_id
+            db.execute(update(Workspace).where(Workspace.created_by == stale_id).values(created_by=user_id))
+            db.execute(update(RateSnapshot).where(RateSnapshot.created_by == stale_id).values(created_by=user_id))
+            db.execute(update(ImportBatch).where(ImportBatch.created_by == stale_id).values(created_by=user_id))
+            db.flush()
+            db.delete(existing_by_email)
+            db.commit()
+            db.refresh(profile)
+            return profile
+
         profile = Profile(
             id=user_id,
-            email=email,
+            email=normalized_email,
             full_name=full_name,
             email_verified=email_verified,
             email_verified_at=datetime.now(UTC) if email_verified else None,
@@ -95,12 +175,19 @@ def sync_profile(
             mfa_enabled=mfa_enabled or (is_admin and settings.cosmivo_env in {"development", "test"}),
         )
         db.add(profile)
-        db.commit()
-        db.refresh(profile)
+        try:
+            db.commit()
+            db.refresh(profile)
+        except IntegrityError:
+            db.rollback()
+            concurrent = db.get(Profile, user_id)
+            if concurrent is None:
+                raise
+            profile = concurrent
     else:
         changed = False
-        if email and profile.email != email:
-            profile.email = email
+        if normalized_email and profile.email != normalized_email:
+            profile.email = normalized_email
             changed = True
         if full_name and not profile.full_name:
             profile.full_name = full_name

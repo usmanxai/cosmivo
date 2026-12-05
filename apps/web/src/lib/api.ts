@@ -87,13 +87,24 @@ export async function apiFetch<T>(
       request_id: res.headers.get('X-Request-Id') ?? '-',
     };
     try {
-      const parsed = (await res.json()) as Partial<ApiErrorEnvelope>;
-      envelope = {
-        code: parsed.code ?? envelope.code,
-        message: parsed.message ?? envelope.message,
-        request_id: parsed.request_id ?? envelope.request_id,
-        field_errors: parsed.field_errors,
-      };
+      const rawText = await res.text();
+      if (rawText) {
+        try {
+          const parsed = JSON.parse(rawText) as Partial<ApiErrorEnvelope> & { detail?: unknown };
+          const detailMsg = typeof parsed.detail === 'string' ? parsed.detail : undefined;
+          envelope = {
+            code: parsed.code ?? envelope.code,
+            message: parsed.message ?? detailMsg ?? envelope.message,
+            request_id: parsed.request_id ?? envelope.request_id,
+            field_errors: parsed.field_errors,
+          };
+        } catch {
+          const trimmed = rawText.trim();
+          if (trimmed && !trimmed.startsWith('<')) {
+            envelope.message = `${envelope.message}: ${trimmed.slice(0, 180)}`;
+          }
+        }
+      }
     } catch {
       // Fallback to generic envelope
     }

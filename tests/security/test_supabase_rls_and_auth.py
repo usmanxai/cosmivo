@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings, get_settings
 from app.core.errors import CosmivoError
+from app.core.supabase import verify_supabase_access_token
+from app.db.session import _normalize_database_url
 from app.main import create_app
 from app.services.storage import sign_private_object_url, store_private_object
 from tests.conftest import (
@@ -202,3 +206,80 @@ def test_auth_config_exposes_only_public_anon_key() -> None:
             assert body["supabase_anon_key"] == ""
     finally:
         app.dependency_overrides.clear()
+
+
+def test_normalize_database_url_for_supabase_psycopg_and_vercel(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert (
+        _normalize_database_url("postgres://user:pass@host:6543/postgres")
+        == "postgresql+psycopg://user:pass@host:6543/postgres"
+    )
+    assert (
+        _normalize_database_url("postgresql://user:pass@host:5432/postgres")
+        == "postgresql+psycopg://user:pass@host:5432/postgres"
+    )
+    monkeypatch.setenv("VERCEL", "1")
+    assert _normalize_database_url("sqlite:///./.data/cosmivo_dev.db") == "sqlite:////tmp/cosmivo_dev.db"
+    assert _normalize_database_url("sqlite:////tmp/custom.db") == "sqlite:////tmp/custom.db"
+
+
+def test_sync_profile_relinks_verified_email_without_500_and_blocks_unverified(client: TestClient) -> None:
+    tok_old, ws_id, _ = signup_and_create_workspace(client, "relink@cosmivo.in", "Relink Corp")
+
+    me_old = client.get("/v1/auth/me", headers={"Authorization": f"Bearer {tok_old}"})
+    assert me_old.status_code == 200
+
+    # Unverified token claiming an existing email under a new sub is rejected cleanly (409, never 500)
+    tok_unverified, _ = mint_supabase_jwt(email="relink@cosmivo.in", email_verified=False)
+    blocked = client.get("/v1/auth/me", headers={"Authorization": f"Bearer {tok_unverified}"})
+    assert blocked.status_code == 409
+
+    # Verified token with a rotated Supabase user UUID re-links cleanly without losing workspace access
+    tok_new, new_uid = mint_supabase_jwt(email="relink@cosmivo.in", full_name="Relinked User", email_verified=True)
+    me_new = client.get("/v1/auth/me", headers={"Authorization": f"Bearer {tok_new}"})
+    assert me_new.status_code == 200
+    assert me_new.json()["user"]["id"] == new_uid
+    assert [w["id"] for w in me_new.json()["workspaces"]] == [ws_id]
+
+
+def test_verify_supabase_token_handles_jwks_and_network_errors_without_500(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = jwt.encode(
+        {"sub": "u1", "email": "u1@cosmivo.in", "aud": "authenticated", "exp": 9999999999},
+        "ignored-secret-key-at-least-32-chars",
+        algorithm="HS256",
+    )
+    # Replace header alg with ES256 by minting fake unverified token structure for JWKS path
+    es_token = jwt.encode(
+        {"sub": "u1", "email": "u1@cosmivo.in", "aud": "authenticated", "exp": 9999999999},
+        "dummy-hs-secret-key-at-least-32-chars",
+        algorithm="HS256",
+    )
+    _ = token
+    header_b64, body_b64, sig_b64 = es_token.split(".")
+    import base64
+    import json
+
+    fake_hdr = base64.urlsafe_b64encode(json.dumps({"alg": "ES256", "kid": "missing"}).encode()).rstrip(b"=").decode()
+    fake_es_token = f"{fake_hdr}.{body_b64}.{sig_b64}"
+
+    class FailingJwkClient:
+        def get_signing_key_from_jwt(self, _tok: str) -> object:
+            raise jwt.exceptions.PyJWKClientConnectionError("network down")
+
+    monkeypatch.setattr("app.core.supabase._get_jwks_client", lambda _url: FailingJwkClient())
+
+    def failing_get(*_args: object, **_kwargs: object) -> object:
+        raise httpx.ConnectError("supabase unreachable")
+
+    monkeypatch.setattr(httpx, "get", failing_get)
+
+    cfg = Settings(
+        cosmivo_env="test",
+        cosmivo_auth_mode="supabase",
+        supabase_url="https://demo.supabase.co",
+        supabase_anon_key="sb_publishable_demo",
+        cosmivo_jwt_secret="x" * 40,
+    )
+    with pytest.raises(CosmivoError) as exc:
+        verify_supabase_access_token(fake_es_token, cfg)
+    assert exc.value.status_code == 502
+    assert exc.value.code == "SUPABASE_UNREACHABLE"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models import Voice
@@ -75,4 +76,7 @@ def seed_default_voices(db: Session) -> None:
             db.add(Voice(**row))
             created = True
     if created:
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()

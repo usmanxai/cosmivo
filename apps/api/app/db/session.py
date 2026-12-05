@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import create_engine, event, inspect
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import get_settings
@@ -14,15 +16,29 @@ class Base(DeclarativeBase):
     pass
 
 
+def _normalize_database_url(database_url: str) -> str:
+    url = database_url.strip().strip('"').strip("'")
+    if url.startswith("postgres://"):
+        url = "postgresql+psycopg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://") :]
+    elif os.getenv("VERCEL") and url.startswith("sqlite") and url != "sqlite:///:memory:":
+        raw_path = url.replace("sqlite:///", "", 1)
+        if not raw_path.startswith("/tmp/"):
+            return "sqlite:////tmp/cosmivo_dev.db"
+    return url
+
+
 def _build_engine(database_url: str) -> Engine:
-    if database_url.startswith("sqlite"):
-        if database_url != "sqlite:///:memory:":
-            raw_path = database_url.replace("sqlite:///", "", 1)
+    normalized = _normalize_database_url(database_url)
+    if normalized.startswith("sqlite"):
+        if normalized != "sqlite:///:memory:":
+            raw_path = normalized.replace("sqlite:///", "", 1)
             db_file = Path(raw_path)
             db_file.parent.mkdir(parents=True, exist_ok=True)
         engine = create_engine(
-            database_url,
-            connect_args={"check_same_thread": False},
+            normalized,
+            connect_args={"check_same_thread": False, "timeout": 15},
             future=True,
         )
 
@@ -35,8 +51,14 @@ def _build_engine(database_url: str) -> Engine:
 
         return engine
 
+    connect_args: dict[str, object] = {}
+    if normalized.startswith("postgresql+psycopg"):
+        # Disable server-side prepared statements so Supabase/PgBouncer transaction poolers work cleanly.
+        connect_args["prepare_threshold"] = None
+
     return create_engine(
-        database_url,
+        normalized,
+        connect_args=connect_args,
         pool_pre_ping=True,
         future=True,
     )
@@ -69,6 +91,11 @@ def init_db() -> None:
         # Respect Supabase SQL migrations in Postgres; initialize missing tables only on blank DBs
         inspector = inspect(engine)
         if not inspector.has_table("workspaces"):
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            except SQLAlchemyError:
+                pass
             Base.metadata.create_all(bind=engine)
 
     with SessionLocal() as db:

@@ -119,25 +119,35 @@ def verify_supabase_access_token(token: str, settings: Settings) -> VerifiedSupa
             return _parse_identity_claims(claims)
         except jwt.ExpiredSignatureError as exc:
             raise CosmivoError(401, "TOKEN_EXPIRED", "Authentication token has expired") from exc
-        except jwt.InvalidTokenError:
+        except jwt.PyJWTError:
             pass
 
     # 3. Authoritative fallback via Supabase Auth /auth/v1/user (never exposes service role key)
     if settings.supabase_url and settings.supabase_anon_key:
-        res = httpx.get(
-            f"{settings.supabase_url.rstrip('/')}/auth/v1/user",
-            headers={
-                "apikey": settings.supabase_anon_key,
-                "Authorization": f"Bearer {token}",
-            },
-            timeout=5.0,
-        )
+        try:
+            res = httpx.get(
+                f"{settings.supabase_url.rstrip('/')}/auth/v1/user",
+                headers={
+                    "apikey": settings.supabase_anon_key,
+                    "Authorization": f"Bearer {token}",
+                },
+                timeout=5.0,
+            )
+        except httpx.HTTPError as exc:
+            raise CosmivoError(502, "SUPABASE_UNREACHABLE", "Unable to reach Supabase Auth service") from exc
         if res.status_code == 200:
-            data = res.json()
+            try:
+                data = res.json()
+            except ValueError as exc:
+                raise CosmivoError(502, "SUPABASE_INVALID_RESPONSE", "Invalid response from Supabase Auth") from exc
+            user_id = str(data.get("id") or "").strip()
+            user_email = str(data.get("email") or "").strip().lower()
+            if not user_id or not user_email:
+                raise CosmivoError(401, "INVALID_TOKEN", "Supabase Auth user profile incomplete")
             meta = data.get("user_metadata") or {}
             return VerifiedSupabaseIdentity(
-                user_id=str(data["id"]),
-                email=str(data.get("email") or "").strip().lower(),
+                user_id=user_id,
+                email=user_email,
                 full_name=str(meta.get("full_name") or "").strip(),
                 email_verified=bool(data.get("email_confirmed_at") or data.get("confirmed_at")),
                 mfa_enabled=bool(data.get("factors")),
@@ -157,18 +167,29 @@ def supabase_auth_signup(
     if not settings.supabase_url or not settings.supabase_anon_key:
         raise CosmivoError(503, "SUPABASE_NOT_CONFIGURED", "Supabase Auth URL and anon key are not configured")
 
-    res = httpx.post(
-        f"{settings.supabase_url.rstrip('/')}/auth/v1/signup",
-        headers={
-            "apikey": settings.supabase_anon_key,
-            "Content-Type": "application/json",
-        },
-        json={"email": email, "password": password, "data": {"full_name": full_name}},
-        timeout=8.0,
-    )
-    payload = res.json() if res.content else {}
+    try:
+        res = httpx.post(
+            f"{settings.supabase_url.rstrip('/')}/auth/v1/signup",
+            headers={
+                "apikey": settings.supabase_anon_key,
+                "Content-Type": "application/json",
+            },
+            json={"email": email, "password": password, "data": {"full_name": full_name}},
+            timeout=8.0,
+        )
+    except httpx.HTTPError as exc:
+        raise CosmivoError(502, "SUPABASE_UNREACHABLE", "Unable to reach Supabase Auth service") from exc
+    try:
+        payload = res.json() if res.content else {}
+    except ValueError:
+        payload = {}
     if res.status_code >= 400:
-        msg = str(payload.get("msg") or payload.get("error_description") or "Supabase signup failed")
+        msg = str(
+            payload.get("msg")
+            or payload.get("error_description")
+            or payload.get("message")
+            or "Supabase signup failed"
+        )
         code = "EMAIL_ALREADY_REGISTERED" if "already" in msg.lower() else "AUTH_SIGNUP_FAILED"
         raise CosmivoError(409 if code == "EMAIL_ALREADY_REGISTERED" else 400, code, msg)
     return payload
@@ -183,18 +204,30 @@ def supabase_auth_login(
     if not settings.supabase_url or not settings.supabase_anon_key:
         raise CosmivoError(503, "SUPABASE_NOT_CONFIGURED", "Supabase Auth URL and anon key are not configured")
 
-    res = httpx.post(
-        f"{settings.supabase_url.rstrip('/')}/auth/v1/token?grant_type=password",
-        headers={
-            "apikey": settings.supabase_anon_key,
-            "Content-Type": "application/json",
-        },
-        json={"email": email, "password": password},
-        timeout=8.0,
-    )
-    payload = res.json() if res.content else {}
+    try:
+        res = httpx.post(
+            f"{settings.supabase_url.rstrip('/')}/auth/v1/token?grant_type=password",
+            headers={
+                "apikey": settings.supabase_anon_key,
+                "Content-Type": "application/json",
+            },
+            json={"email": email, "password": password},
+            timeout=8.0,
+        )
+    except httpx.HTTPError as exc:
+        raise CosmivoError(502, "SUPABASE_UNREACHABLE", "Unable to reach Supabase Auth service") from exc
+    try:
+        payload = res.json() if res.content else {}
+    except ValueError:
+        payload = {}
     if res.status_code >= 400:
-        raise CosmivoError(401, "INVALID_CREDENTIALS", str(payload.get("error_description") or "Invalid credentials"))
+        msg = str(
+            payload.get("msg")
+            or payload.get("error_description")
+            or payload.get("message")
+            or "Invalid credentials"
+        )
+        raise CosmivoError(401, "INVALID_CREDENTIALS", msg)
     return payload
 
 
