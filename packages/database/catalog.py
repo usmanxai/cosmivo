@@ -41,6 +41,7 @@ COSMIVO_TABLES = {
     "api_keys": "api_keys",
     "audit_logs": "audit_logs",
     "idempotency_records": "idempotency_records",
+    "demo_requests": "demo_requests",
 }
 
 COSMIVO_STORAGE_BUCKETS = {

@@ -15,7 +15,8 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.core.errors import CosmivoError
 from app.core.security import rate_limiter
-from app.db.models import Voice
+from app.core.supabase import supabase_insert_demo_request
+from app.db.models import DemoRequest, Voice
 from app.db.session import get_db
 from engine.adapters.registry import build_provider_bundle
 
@@ -199,8 +200,10 @@ async def preview_agent_voice(
 def submit_demo_request(
     body: PublicDemoRequest,
     request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict:
-    """Public unauthenticated demo booking submission with PII-redacted logging."""
+    """Public unauthenticated demo booking submission persisted in DB/Supabase with PII-redacted logging."""
     host = request.client.host if request.client else "unknown"
     rate_limiter.check(f"public_demo:{host}", limit=10, window_seconds=60)
 
@@ -223,15 +226,62 @@ def submit_demo_request(
         )
 
     req_id = f"demo_{uuid4().hex[:12]}"
+    submitted_at = datetime.now(UTC)
+    clean_name = body.full_name.strip()
+    clean_company = body.company.strip()
+    clean_phone = body.phone.strip()
+    clean_use_case = body.use_case.strip()
+
+    demo = DemoRequest(
+        id=str(uuid4()),
+        request_id=req_id,
+        full_name=clean_name,
+        work_email=email,
+        company=clean_company,
+        phone=clean_phone,
+        preferred_language=body.preferred_language,
+        use_case=clean_use_case,
+        status="received",
+        source="website_book_demo",
+        created_at=submitted_at,
+    )
+    db.add(demo)
+    db.commit()
+    db.refresh(demo)
+
+    is_postgres = bool(db.bind and db.bind.dialect.name == "postgresql")
+    supabase_synced = is_postgres
+    if not is_postgres and settings.supabase_url and settings.supabase_service_role_key:
+        supabase_synced = supabase_insert_demo_request(
+            settings=settings,
+            record={
+                "id": demo.id,
+                "request_id": demo.request_id,
+                "full_name": demo.full_name,
+                "work_email": demo.work_email,
+                "company": demo.company,
+                "phone": demo.phone,
+                "preferred_language": demo.preferred_language,
+                "use_case": demo.use_case,
+                "status": demo.status,
+                "source": demo.source,
+                "created_at": submitted_at.isoformat(),
+            },
+        )
+        if not supabase_synced:
+            logger.warning("Demo request %s stored locally; Supabase PostgREST sync pending", req_id)
+
     logger.info(
-        "Demo request %s submitted for company=%s language=%s",
+        "Demo request %s submitted for company=%s language=%s supabase_synced=%s",
         req_id,
-        body.company.strip(),
+        clean_company,
         body.preferred_language,
+        supabase_synced,
     )
     return {
-        "request_id": req_id,
-        "status": "received",
-        "preferred_language": body.preferred_language,
-        "submitted_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "id": demo.id,
+        "request_id": demo.request_id,
+        "status": demo.status,
+        "preferred_language": demo.preferred_language,
+        "submitted_at": submitted_at.isoformat().replace("+00:00", "Z"),
     }

@@ -83,6 +83,7 @@ def reconfigure_database(database_url: str) -> None:
 def init_db() -> None:
     global _initialized
     import app.db.models  # noqa: F401
+    from app.db.models import DemoRequest
     from app.db.seed import seed_default_voices
 
     if engine.dialect.name == "sqlite":
@@ -97,6 +98,8 @@ def init_db() -> None:
             except SQLAlchemyError:
                 pass
             Base.metadata.create_all(bind=engine)
+        elif not inspector.has_table("demo_requests"):
+            Base.metadata.tables[DemoRequest.__tablename__].create(bind=engine, checkfirst=True)
 
     with SessionLocal() as db:
         seed_default_voices(db)

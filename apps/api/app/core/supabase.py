@@ -306,3 +306,26 @@ def supabase_storage_delete(
     )
     if res.status_code >= 400 and res.status_code != 404:
         raise CosmivoError(502, "STORAGE_DELETE_FAILED", "Failed to delete storage object")
+
+
+def supabase_insert_demo_request(
+    *,
+    settings: Settings,
+    record: dict[str, Any],
+) -> bool:
+    """Persist a public Book Demo submission into Supabase PostgREST using service credentials."""
+    if not settings.supabase_url or not settings.supabase_service_role_key:
+        return False
+    url = f"{settings.supabase_url.rstrip('/')}/rest/v1/demo_requests"
+    headers = _service_headers(settings, content_type="application/json")
+    headers["Prefer"] = "return=minimal"
+    try:
+        res = httpx.post(
+            url,
+            headers=headers,
+            json=record,
+            timeout=6.0,
+        )
+    except httpx.HTTPError:
+        return False
+    return res.status_code < 400

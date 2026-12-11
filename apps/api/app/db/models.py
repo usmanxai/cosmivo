@@ -893,3 +893,25 @@ class IdempotencyRecord(Base):
     response: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class DemoRequest(Base):
+    """Public Book Demo lead submission stored in Supabase/PostgreSQL."""
+
+    __tablename__ = "demo_requests"
+    __table_args__ = (
+        Index("idx_demo_requests_created_at", "created_at"),
+        Index("idx_demo_requests_work_email", "work_email"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    request_id: Mapped[str] = mapped_column(String(36), unique=True, nullable=False)
+    full_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    work_email: Mapped[str] = mapped_column(String(200), nullable=False)
+    company: Mapped[str] = mapped_column(String(160), nullable=False)
+    phone: Mapped[str] = mapped_column(String(32), nullable=False)
+    preferred_language: Mapped[str] = mapped_column(String(16), nullable=False, default="en-IN")
+    use_case: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="received")
+    source: Mapped[str] = mapped_column(String(64), nullable=False, default="website_book_demo")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

@@ -167,6 +167,8 @@ def test_supabase_migrations_enforce_rls_and_exclude_passwords() -> None:
     # Storage buckets private & workspace-prefixed
     assert "cosmivo-recordings" in storage_sql
     assert "supabase_realtime" in storage_sql
+    demo_sql = (repo / "supabase/migrations/0004_demo_requests.sql").read_text(encoding="utf-8")
+    assert "ALTER TABLE public.demo_requests ENABLE ROW LEVEL SECURITY;" in demo_sql
     assert TEST_SUPABASE_JWT_SECRET != ""
 
 

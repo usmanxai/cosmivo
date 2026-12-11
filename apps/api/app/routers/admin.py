@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.core.deps import AuthContext, require_platform_admin
 from app.core.errors import CosmivoError
-from app.db.models import AuditLog, Job, Wallet, Workspace
+from app.db.models import AuditLog, DemoRequest, Job, Wallet, Workspace
 from app.db.session import get_db
 from app.services.audit import record_audit_log
 from app.services.billing import grant_credits
@@ -211,6 +211,34 @@ def admin_audit_logs(
                 "created_at": a.created_at.isoformat(),
             }
             for a in rows
+        ],
+        "total": len(rows),
+    }
+
+
+@router.get("/demo-requests")
+def admin_list_demo_requests(
+    limit: int = Query(default=50, ge=1, le=200),
+    _: AuthContext = Depends(require_platform_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    rows = db.scalars(select(DemoRequest).order_by(DemoRequest.created_at.desc()).limit(limit)).all()
+    return {
+        "items": [
+            {
+                "id": d.id,
+                "request_id": d.request_id,
+                "full_name": d.full_name,
+                "work_email": d.work_email,
+                "company": d.company,
+                "phone": d.phone,
+                "preferred_language": d.preferred_language,
+                "use_case": d.use_case,
+                "status": d.status,
+                "source": d.source,
+                "created_at": d.created_at.isoformat(),
+            }
+            for d in rows
         ],
         "total": len(rows),
     }
